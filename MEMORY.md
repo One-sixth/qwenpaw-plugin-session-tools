@@ -61,6 +61,16 @@ frontend/index.js  # WebUI：按钮注册、API 调用
 
 - 全部 best-effort（依赖宿主内部实现，QwenPaw 升级需复检）
 
+
+### regen 发送契约与附件重建（v2.5.7~v2.6.5）
+- **不用 DOM 模拟**：QwenPaw 2.3+ 前端已无 `qwenpaw-sender-input` / `qwenpaw-sender-actions-btn` 类名；regen 成功后直接 `POST /api/console/chat`（官方 SSE 接口，body=AgentRequest：session_id/user_id/channel/input[].content/stream），Bearer token + X-Agent-Id；`resp.ok` 必须显式检查（4xx 不 reject）
+- **附件真实形态（QwenPaw 2.3.0.post1，真实会话取证）**：用户上传的附件**不**在 `metadata.qwenpaw_original_user_content`（旧版本才有），而是以 `type:data`(base64) 内联 content + 一句给模型的文本占位符「用户上传文件[ "名"]，已经下载到 C:\...\media\<uuid>_<name>」；英文形态 `User uploaded a file "x", downloaded to <path>`；旧 system-reminder 是 `file:///URL` 编码。原文件留在 media 目录，**不重新上传**
+- **重建规则**（`session_ops.get_user_content` → `_rebuild_media_block`）：优先 metadata 原始块；否则从占位符提取已上传路径（正则覆盖中文带引号/英文/system-reminder，路径可含空格取到行尾），按扩展名分型重建，与宿主网页发送 `ri()` 一致：**图片=image(image_url)、视频=video(video_url)、音频=audio(data)、其余=file(file_url+file_name)**；图片必须是 image 块（宿主 file 分支 media_type 硬编码 octet-stream 模型看不到，image 分支才 mimetypes 猜 image/jpeg）；base64 data 块跳过不回灌；去重按归一化 URL（解码/去 file:///前导/统一分隔符）
+- **身份不靠前端兜底**（v2.6.0+）：`window.currentUserId/currentChannel` 已废弃恒 default/console；`session_ops.resolve_identity()` 从宿主 ChatManager 的 ChatSpec 解析真实 (user_id, channel)（先带 user_id 过滤查隔离用户，查不到再不带过滤查一次纠正错兜底），全部 6 个 HTTP 端点统一调用并回传；前端 regen sendBody 用回传值，并补 `qwenpaw_client_message_id`（crypto.randomUUID）使宿主写 turn_state
+- **纯文本兜底**：`rewound_content` 为空时退回 `[{type:text,text:rewound_message}]`
+
+
+
 ### fork 历史继承修复（v2.5.6）
 - **根因**（2026-11-11 调查实锤）：scroll 簿记随会话文件持久化（`agent.scroll`，宿主
   manager `to_dict()`），fork 整文件复制后宿主 `_persist_new` 判定父历史「已持久化」
