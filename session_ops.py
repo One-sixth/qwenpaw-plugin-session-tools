@@ -11,6 +11,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
+from urllib.parse import unquote
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,218 @@ TIME_MATCH_TIERS = (1.0, 2.0, 3.0)
 # completed_at 为整秒截断（向下取整），快回复（首段保存距完成 <1s）时
 # 目标可能落进截断缝隙，右边界 +1s 保证覆盖（2026-11-11 v2.5.3 确立）。
 RANGE_END_TOLERANCE = 1.0
+
+
+# 宿主写盘时把附件转成给模型看的文本占位符，同时把原文件留在 media 目录。
+# 两种占位符形态（见 real session idx14/idx16 与旧会话 system-reminder）：
+#   用户上传文件，已经下载到 C:\...\media\<uuid>_<name>.jpg
+#   <system-reminder>An attached file named 'x' is saved into file:///C:/... </system-reminder>
+_MEDIA_HINT_RE = re.compile(
+    r"(?:"
+    r"用户上传文件(?:\s+\"[^\"]*\")?[，,]?\s*已经下载到\s*"   # 中文（可带 "文件名"）
+    r"|User uploaded a file[^\n]*?,\s*downloaded to\s*"        # 英文
+    r"|An attached file named\s+'[^']*'\s+is saved into\s+file:///"  # system-reminder
+    r")\s*(.+?)(?=\s*</system-reminder>|$)",                   # 路径可含空格，取到行尾
+    re.IGNORECASE,
+)
+# media 文件名形如 <32位hex>_原名.ext
+_MEDIA_UUID_PREFIX_RE = re.compile(r"^[0-9a-f]{32}_")
+
+# 宿主发送路径 ri() 按 MIME 分型：image→image_url / video→video_url /
+# audio→data / 其他→file。媒体类型猜错会让模型看不到图像（file 分支硬编码
+# application/octet-stream，image 分支才会 mimetypes 猜出 image/jpeg）。
+
+def _normalize_media_url(path: str) -> str:
+    """归一化媒体路径供去重：解码、去 file:// 前缀、去前导 /、统一分隔符。"""
+    s = unquote(path or "")
+    if s.startswith("file:///"):
+        s = s[8:]
+    elif s.startswith("file://"):
+        s = s[7:]
+    s = s.lstrip("/").replace("\\", "/")
+    return s.rstrip(".")
+
+
+
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff",
+               ".tif", ".svg", ".ico", ".heic", ".heif", ".avif"}
+_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".avi", ".mkv", ".m4v", ".mpeg",
+               ".mpg", ".flv", ".3gp"}
+_AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus",
+               ".wma", ".aiff", ".amr"}
+
+
+def _media_hint_path(text: str) -> str | None:
+    """从给模型的文本占位符里提取已上传媒体的本地路径。"""
+    m = _MEDIA_HINT_RE.search(text or "")
+    return m.group(1) if m else None
+
+
+def _rebuild_media_block(path: str) -> dict | None:
+    """用已上传的媒体路径重建附件块（不重新上传文件）。
+
+    必须与宿主发送路径 ri() 的分型一致：image/video/audio 用各自 URL 字段，
+    其余才是 file 块。关键：file 分支会把 media_type 硬编码成
+    application/octet-stream（模型认不出图像），而 image 分支会用
+    mimetypes.guess_type 猜出 image/jpeg——所以图片**必须**重建为 image 块，
+    否则 regen 后模型看不到图像、界面也不显示附件卡片。
+    宿主 _ensure_url_scheme 会把本地路径 / 盘符自动转成 file://。
+    """
+    if not path:
+        return None
+    # 无条件 unquote：file:/// 形态的占位符路径可能带 %E6%8A%A5 编码，
+    # 而正则已吃掉 file:/// 前缀，不能靠 startswith("file:") 判断。
+    cleaned = unquote(path)
+    if cleaned.startswith("file:///"):
+        cleaned = cleaned[8:]
+    elif cleaned.startswith("file://"):
+        cleaned = cleaned[7:]
+    # 仅在 system-reminder 形态（路径来自 file:/// 且以句点收尾）剥尾点；
+    # 普通路径原名可能合法地以 "." 结尾，不能无条件剥。
+    if cleaned.endswith(".") and not Path(cleaned).suffix:
+        cleaned = cleaned.rstrip(".")
+    suffix = Path(cleaned).suffix.lower()
+    if suffix in _IMAGE_EXTS:
+        return {"type": "image", "image_url": cleaned}
+    if suffix in _VIDEO_EXTS:
+        return {"type": "video", "video_url": cleaned}
+    if suffix in _AUDIO_EXTS:
+        return {"type": "audio", "data": cleaned}
+    name = Path(cleaned.replace("/", "\\")).name
+    name = _MEDIA_UUID_PREFIX_RE.sub("", name) or name
+    return {"type": "file", "file_url": cleaned, "file_name": name}
+
+
+def get_user_content(msg: Any) -> list:
+    """重建用户消息 content，供 regen 原样回灌 POST /api/console/chat。
+
+    QwenPaw 2.3 的真实形态（见会话文件）：用户上传的附件以
+    ``type:data``(base64) 写在 content 里，旁边配一句给模型看的文本占位符
+    「用户上传文件，已经下载到 C:\\...\\media\\<uuid>_<name>.jpg」，原文件
+    留在 media 目录。旧版本则把原始块存进 metadata.qwenpaw_original_user_content。
+
+    两种形态都要处理：
+    - 优先用 metadata 里的原始块（若存在）；
+    - 否则从 content 重建：过滤文本占位符、把 data/image 块与占位符路径按
+      扩展名分型转成 image(image_url)/video(video_url)/audio(data)/
+      file(file_url+file_name) 块（与宿主网页发送路径 ri() 一致，图片必须
+      是 image 块，否则宿主的 file 分支会标成 octet-stream 让模型看不到图）。
+      本地路径宿主会自动拼 file://，无需重新上传。
+    """
+    if isinstance(msg, list) and msg:
+        msg = msg[0]
+    if not isinstance(msg, dict):
+        return []
+    metadata = msg.get("metadata")
+    original = (
+        metadata.get("qwenpaw_original_user_content")
+        if isinstance(metadata, dict) else None
+    )
+    if isinstance(original, list) and original:
+        return [dict(b) for b in original if isinstance(b, dict)]
+
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    if not isinstance(content, list):
+        return []
+
+    result: list = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            text = block.get("text", "")
+            if not text:
+                continue
+            # 文本占位符转成 file 引用块：它本身只是提示，附件本体在 media 目录，
+            # 回灌 file_url 让宿主拼 file:// 即可，无需重新上传。
+            hint = _media_hint_path(text)
+            if hint:
+                fb = _rebuild_media_block(hint)
+                if fb:
+                    result.append(fb)
+                continue
+            result.append({"type": "text", "text": text})
+        elif btype == "file":
+            # 原样保留 file 块（宿主读 file_name，不做 filename 归一化）
+            result.append(dict(block))
+        elif btype == "image":
+            # 宿主 image 分支只读顶层 image_url，不读 source.url——
+            # 若块是 {type:image, source:{url:...}} 必须重建，否则被丢弃。
+            url = block.get("image_url") or (block.get("source") or {}).get("url")
+            if url:
+                result.append(_rebuild_media_block(url) or dict(block))
+            else:
+                result.append(dict(block))
+        elif btype == "data":
+            source = block.get("source") or {}
+            url = source.get("url")
+            fb = _rebuild_media_block(url) if url else None
+            if fb:
+                result.append(fb)
+            # base64 无 url 的 data 块跳过——附件由旁边的文本占位符重建，
+            # 避免把整段 base64 回灌撑爆请求。
+    # 去重：data 块带 url 与文本占位符可能指向同一文件。URL 先归一化
+    # （去 file://、前导 /、解码、统一分隔符）避免 /C:/ 与 C:/ 判成两个。
+    seen = set()
+    unique = []
+    for b in result:
+        raw = (b.get("file_url") or b.get("image_url") or
+               b.get("video_url") or b.get("data") or "")
+        media_key = _normalize_media_url(raw) if raw else ""
+        # 无 URL 且无文本的块（如只有 file_id）不去重，避免误删不同附件
+        if media_key:
+            key = (b.get("type"), media_key)
+        elif b.get("text"):
+            key = ("text", b["text"])
+        else:
+            unique.append(b)
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(b)
+    return unique
+
+
+async def resolve_identity(chat_manager, session_id: str, user_id: str,
+                           channel: str) -> tuple[str, str]:
+    """从宿主 ChatManager 的 ChatSpec 解析会话真实 (user_id, channel)。
+
+    前端 window.currentUserId / currentChannel 已废弃、恒返回 default/console；
+    多用户部署下用兜底值会让 session 文件定位与 POST /console/chat 发到不同 chat。
+    解析顺序：先带 user_id 过滤查（用户隔离），查不到再不带过滤查一次（前端
+    user_id 是错兜底时的纠正路径）；仍未注册则降级用请求参数。
+    """
+    if chat_manager is None:
+        return user_id, channel or "console"
+    chat_id = None
+    try:
+        chat_id = await chat_manager.get_chat_id_by_session(
+            session_id=session_id, channel=channel or "console",
+            user_id=user_id or None,
+        )
+    except Exception:
+        logger.debug("按 user_id 反查 chat 失败，尝试不带过滤", exc_info=True)
+    if not chat_id:
+        try:
+            chat_id = await chat_manager.get_chat_id_by_session(
+                session_id=session_id, channel=channel or "console",
+            )
+        except Exception:
+            logger.debug("不带 user_id 反查 chat 失败", exc_info=True)
+    if chat_id:
+        try:
+            chat = await chat_manager.get_chat(chat_id)
+            if chat is not None and getattr(chat, "user_id", None) and getattr(chat, "channel", None):
+                return chat.user_id, chat.channel
+        except Exception:
+            logger.debug("读取 ChatSpec 身份失败", exc_info=True)
+    return user_id, channel or "console"
+
+
 
 
 # ── scroll 簿记继承修复（v2.5.6）─────────────────────────────────────

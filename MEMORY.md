@@ -1,12 +1,11 @@
 # qwenpaw-plugin-session-tools 项目记忆
 
-> 最后更新：2026-11-10
 
 ## 项目概览
 
 - **路径**：`D:\Data\github_repo\qwenpaw-plugin-session-tools`
 - **定位**：QwenPaw 会话管理增强插件：回退对话、分叉会话、重新生成回复、删除消息、静默记录
-- **版本**：v2.5.0（2026-11-10）
+- **版本**：v2.6.5（2026-11-29）
 - **使用方式**：WebUI 按钮（消息气泡下方）+ 控制台命令（`/rewind`、`/fork`、`/regen`、`/noreply`）
 - **安装**：`python scripts/build_release.py` 打包 → `qwenpaw plugin install dist/qwenpaw-plugin-session-tools-v<版本>.zip --force`，热安装后 Ctrl+F5 刷新生效（2026-11-10 起改用 zip 包安装，与 pro 一致；打包脚本含 MEMORY.md 泄漏自检）
 
@@ -50,10 +49,17 @@ frontend/index.js  # WebUI：按钮注册、API 调用
 - workspace 路径跟随当前 agent：`get_agent_for_request(request)` 解析（优先级：agent_id 参数 → request.state.agent_id → X-Agent-Id header → active agent）
 - 前端 `callApi` 用**原生 fetch** + `host.getSelectedAgentId()` 手动设 `X-Agent-Id`；**禁用 `host.fetch`**（内部再拼一次 `/api` → `.../api/api/...` 404/405）
 
-### 前端 purgeMessageCache（v2.5.0）
-- rewind/delete 刷新前清：`qwenpaw_pending_user_msg_{chatId}`（localStorage+sessionStorage 双存储双 key，宿主发送中消息持久化，reload 复活成气泡=「回退后删不掉」根因）+ React 内存消息 store（root fiber 遍历 `clearSessionMessages`）
-- fork/regen 刷新**不** purge（regen 后续还有模拟发送，清缓存会干扰新 run 流式渲染）
-- 全部 best-effort（依赖宿主内部实现，QwenPaw 升级可能失效需复检）
+### 前端 purgeMessageCache（v2.5.8）
+- rewind/delete 刷新前清：枚举 localStorage + sessionStorage 全部 key，凡 `qwenpaw_pending_user_msg_` 前缀一律删除（新版按多个 id 分别写，旧版双 key 清法会漏→reload 复活成假气泡）+ React 内存消息 store（root fiber 遍历 `clearSessionMessages` / `setMessages([])`，上限 8000 步）
+- **不清** `qwenpaw_chat_input_draft_*`（输入框未发送草稿，localStorage 原生恢复）与 `qwenpaw_pending_new_chat`（新会话 composer armed 标志）
+- fork/regen 刷新**不** purge（regen 走 HTTP API 发送后 reload，此时清缓存会干扰新 run 流式渲染）
+- **已知副作用（作者确认接受，v2.6.0）**：全量清会连带清掉其他会话在途的
+  `qwenpaw_pending_user_msg_*`；消息仍随 SSE 写入 session 文件、刷新可恢复，
+  仅短暂影响在途气泡显示。不按 alias 精确清：宿主 id 为 `[agentId, sessionId]`
+  或 `[realId, sessionId]`，realId（`getRealIdForSession`）未暴露给插件，
+  精确清必漏 realId → 假气泡复活。
+
+- 全部 best-effort（依赖宿主内部实现，QwenPaw 升级需复检）
 
 ### fork 历史继承修复（v2.5.6）
 - **根因**（2026-11-11 调查实锤）：scroll 簿记随会话文件持久化（`agent.scroll`，宿主
@@ -88,11 +94,78 @@ frontend/index.js  # WebUI：按钮注册、API 调用
 `register_slash_command()` 注册，返回 `Msg` 阻止 agent 继续，或返回 `None` 让 agent 继续处理。
 
 ### WebUI 按钮注册
-- 用户消息：`chat.requestActions.add()`
-- 助手消息：`chat.actions.add()`
+- 用户消息（`chat.requestActions.add()`）：🔄 regen / ⏪ rewind / 🍴 fork
+- 助手消息（`chat.actions.add()`）：🗑 delete / 🔄 regen / ⏪ rewind / 🍴 fork
+- regen 两类气泡共用同一端点：用户气泡点按时后端从该用户消息位置往前找，
+  命中的就是它自己，回灌其文本+完整附件（无需改后端）
 - 探查按钮默认隐藏：`localStorage.setItem('SessionTools.debug', 'true')` 开启
 
 ## 版本要点
+- **v2.6.5（2026-11-29）**：多路复审抽验后补全附件边界形态——英文提示
+  `User uploaded a file "x", downloaded to`、中文带引号文件名、路径含空格、
+  image(source.url) 重建、data(url) 与占位符去重归一化、扩展名集合对齐宿主
+  （heic/avif/opus/amr 等）、regen 补 client_message_id 使 turn_state 写入。
+  文档路过期描述（README 附件、docstring、测试命名）同步。测试 82 → 87。
+
+- **v2.6.4（2026-11-29）**：网页发送 vs API 发送差异——宿主 `ri()` 按 MIME 分型
+  （图片=`type:image`+image_url，视频/音频各有字段，其余=file）；v2.6.3 一律重建
+  为 `type:file`，而宿主 file 分支 media_type 硬编码 octet-stream（模型认不出
+  图像），image 分支才猜出 image/jpeg。改为按扩展名分型重建（image/video/audio/file），
+  与网页发送一致；去重 key 覆盖各 URL 字段。测试仍 82。
+
+- **v2.6.3（2026-11-29）**：真实会话（`ae9465d0-...`）取证推翻 v2.6.2 的附件
+  修复——该版本附件以 `type:data`(base64) 内联 content + 文本占位符
+  「已经下载到 C:\...\media\<uuid>_<name>」存在，**metadata 无原始块**；
+  data 块被宿主 `_request_input_to_msgs`（无 data 分支）丢弃，附件一直丢。
+  重写 `get_user_content`：从文本占位符提取已上传路径 → 重建
+  `type:file`+`file_url`(本地路径)+`file_name`(去 uuid 前缀)，宿主
+  `_ensure_url_scheme` 自动拼 `file://`，**无需重新上传**；撤销 v2.5.9 的
+  `file_name→filename` 归一化（宿主读 file_name）。测试 79 → 82。
+
+- **v2.6.2（2026-11-29）**：四路最终交叉复审 → 抽验后采纳两修：
+  ① **H1 严重**：宿主把原始附件块存进 `metadata.qwenpaw_original_user_content`，
+  `content` 里只剩 `<system-reminder>` 文本占位符；`get_user_content` 改为优先读
+  metadata、回退 content，测试夹具改真实会话形态（附件此前实际一直丢失）。
+  ② **M1**：`_resolve_identity` 从只用于 regen 扩展到全部 6 个 HTTP 端点。
+  文档路三修（README 按钮表写反、前端注释过期、MEMORY 头部时间戳删除）。
+  测试 78 → 79。复审 M2（无过滤回退歧义）/ L1（client_message_id）记录不改。
+
+- **v2.6.1（2026-11-29）**：用户气泡新增 🔄 regen 按钮（`chat.requestActions.add()`），
+  与助手气泡共用同一端点；用户气泡 `role="user"` 时后端从该位置往前找用户消息
+  命中的就是自己，回灌文本+完整附件重新生成，无需改后端；confirm 文案改为
+  两类气泡通用。纯前端 + 文档改动，测试仍 78。
+
+- **v2.6.0（2026-11-29）**：M2 加固——前端 `window.currentUserId/currentChannel`
+  已废弃恒兜底 default/console，不再依赖。新增 `session_ops.resolve_identity()`
+  从宿主 ChatManager 的 ChatSpec 解析真实 `(user_id, channel)`（先带 user_id
+  过滤查做用户隔离，查不到再不带过滤查一次纠正错兜底，未注册降级请求参数）；
+  `http_regen` 解析后回传，前端 `POST /console/chat` 用回传值发送。测试 73 → 78。
+  purge 全量清副作用经作者确认接受，详见「前端 purgeMessageCache」章节。
+
+- **v2.5.9（2026-11-29）**：三路无上下文复审 → 逐条抽验后采纳两修：
+  ① regen 发送检查 `resp.ok`（原先 fire-and-forget + `.catch` 只捕网络错误，
+  401/409/400 会静默失败且用户消息已删）；② `get_user_content` 归一化
+  `file_name` → `filename`（宿主 UI 上传写 `file_name`、schema 读 `filename`）。
+  **驳回**：H1 的 token 来源错误子项（抽验确认宿主 `WFe()` 挂了 `getApiToken: go`）。
+  **暂不改**：M2 `window.currentUserId` / `currentChannel` 恒兜底值——当前
+  default/console 部署正确，宿主无更可靠身份 API，多 user 场景需复检。
+  用例 72 → 73；README 版本同步；演练脚本硬编码用户名改 `Path.home()`。
+
+
+- **v2.5.8（2026-11-29）**：purge 修复末尾残留假气泡——新版 QwenPaw 按多个 id
+  （chat id / session id / realId）分别写 `qwenpaw_pending_user_msg_<id>`，旧版
+  只清两个 id 会漏、reload 后复活成"不存在的气泡"；改为枚举两种 storage 全部
+  key 按前缀全清。**草稿不碰**：`qwenpaw_chat_input_draft_*`（输入框未发送文本，
+  localStorage 原生恢复）与 `qwenpaw_pending_new_chat`（新会话 pending composer
+  armed 标志）前缀独立、明确不清。fiber 上限 4000 → 8000，去掉新版无效的
+  `clearSessionMessages(undefined)`。纯前端改动。
+
+- **v2.5.7（2026-11-29）**：regen 适配 QwenPaw 2.3+ —— 新版前端 bundle 已移除
+  `qwenpaw-sender-input` / `qwenpaw-sender-actions-btn` 类名，旧 DOM 回填+模拟点击
+  整体失效；改为成功后直接 `POST /api/console/chat`（官方 SSE 发送接口），
+  绕开不稳定的聊天窗按钮定位。同时修复 regen 丢附件：`session_ops.get_user_content()`
+  提取完整 content 块，后端 `rewound_content` 回传、前端原样回灌（附件沿用已上传
+  media 路径，无需重传）。测试 65 → 72。
 
 - **v2.5.6（2026-11-11）**：fork 历史继承修复——清 scroll 持久化判定位 7 键 + 库行复制（含已驱逐历史，单事务原子）+ index seq 重映射；fork 后新会话在 scroll 数据库立即可查父历史；**三子 agent 交叉复审**（A 核心/B 宿主对齐/C 测试文档）：B 10 项宿主假设全成立零发现；采纳 A-P2-1（remap 病态数据防御）+ C-P2×2（FTS 缺失降级/重复 dedup_key 降级真实路径覆盖，schema 对齐真库独立 ux_dedup）+ 日志区分（复制成功但重映射失败不误报）+ README 2.5.6 + drill 脚本 backup API；测试 52→65；真库演练 1840 行 392ms；作者实测两 fork 会话库行 16/16+26/26 全量重叠生效（详见「fork 历史继承修复」章节）
 - **v2.5.5（2026-11-11）**：无上下文对抗复审（子 agent）修复——http_get_message 补 except ValueError→409（P2-1 半属实，regen 部分系复审误报驳回）；补 3 覆盖洞测试（role=""/naive completed_at/倒挂区间）；CHANGELOG 补 2.5.2 回退说明；README 安装示例版本同步
@@ -107,7 +180,7 @@ frontend/index.js  # WebUI：按钮注册、API 调用
 
 ## 测试
 
-- `test_find_message.py`：65 用例（pytest + asyncio），覆盖定位（ISO/Unix/旧格式/时区）、assistant 区间匹配（漂移 8.8s 复现/截断缝隙/role 排除/上轮不误命中/缺失报错/naive completed_at/倒挂区间）、渐进窗口 3 层 + 闭区间边界（Δ=2.0/3.0）、role 筛选（含旧格式与显式 role=""）、多匹配报错、`find_turn_user`/`find_turn_end` 轮次辅助、边界；**v2.5.6 新增**：scroll 簿记继承修复（库行复制/FTS 排除/幂等/映射表、index 重映射、fork 端到端真临时 DB、降级路径含 FTS 缺失与重复 dedup_key 脏数据、old fmt 防御、index 病态结构防御）；跑法：`python -m pytest test_find_message.py -v`
+- `test_find_message.py`：87 用例（pytest + asyncio），覆盖定位（ISO/Unix/旧格式/时区）、assistant 区间匹配（漂移 8.8s 复现/截断缝隙/role 排除/上轮不误命中/缺失报错/naive completed_at/倒挂区间）、渐进窗口 3 层 + 闭区间边界（Δ=2.0/3.0）、role 筛选（含旧格式与显式 role=""）、多匹配报错、`find_turn_user`/`find_turn_end` 轮次辅助、边界；**v2.5.6 新增**：scroll 簿记继承修复（库行复制/FTS 排除/幂等/映射表、index 重映射、fork 端到端真临时 DB、降级路径含 FTS 缺失与重复 dedup_key 脏数据、old fmt 防御、index 病态结构防御）；跑法：`python -m pytest test_find_message.py -v`
 - **2026-11-10 三子 agent 对抗复审**：报 2 P1 + 12 P2；P1（stop 长阻塞→加 15s 超时；三端点 HTTPException 被吞→补 raise）与关键 P2 全部采纳修复；驳回误报 1 条（ChatSpec.created_at 有 default_factory）；复审法沉淀：让复审员实测 `models.py` 可防"没查证就报必填缺失"类误报
 - **2026-11-11 三子 agent 交叉复审（v2.5.6）**：分域 A 核心/B 宿主对齐/C 测试文档；B 10 项宿主假设全成立零发现；A 抓 remap 病态数据崩溃（P2），C 抓 README 版本引用过期（v2.5.5 的同步只改到 2.5.4 又没跟上）+「库坏降级」测试名不副实（db 不存在分支没进 try 块）；采纳前逐条抽验（grep 工具漏检 README 版本引用、读原文才实锤——抽验不能只信 grep）
 

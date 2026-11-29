@@ -40,6 +40,8 @@ from .session_ops import (
     SessionOperator,
     find_turn_end,
     find_turn_user,
+    get_user_content,
+    resolve_identity,
     sanitize_filename,
 )
 
@@ -116,6 +118,20 @@ async def _stop_session_stream(request: Request, session_id: str, channel: str) 
     except Exception:
         logger.exception("停止会话流式输出失败（忽略，继续操作）")
         return False
+
+
+async def _resolve_identity(request: Request, session_id: str, user_id: str,
+                            channel: str) -> tuple[str, str]:
+    """解析会话真实身份（前端 window.current* 已废弃恒兜底，不可信）。"""
+    try:
+        ws = await _get_workspace(request)
+        return await resolve_identity(
+            getattr(ws, "chat_manager", None), session_id, user_id, channel,
+        )
+    except Exception:
+        logger.debug("解析真实身份失败，降级用请求参数", exc_info=True)
+        return user_id, channel or "console"
+
 
 
 
@@ -405,6 +421,9 @@ async def http_rewind(request: Request, session_id: str,
     入口先停止该会话运行中的流式输出（方案 B），写回前做 expect_count 并发校验。
     """
     try:
+        # 前端 window.current* 已废弃恒兜底；从宿主 ChatSpec 解析真实身份
+        user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
+
         # 方案 B：破坏性操作前先停止目标会话的流式输出（幂等）
         await _stop_session_stream(request, session_id, channel)
 
@@ -454,6 +473,10 @@ async def http_regen(request: Request, session_id: str,
     前端将返回的文本填入输入框并发送，触发 agent 重新生成回复。
     """
     try:
+        # 前端 window.currentUserId/currentChannel 已废弃恒兜底 default/console；
+        # 从宿主 ChatSpec 解析真实身份，避免多用户部署下定位与发送打到不同 chat。
+        user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
+
         # 方案 B：破坏性操作前先停止目标会话的流式输出（幂等）
         await _stop_session_stream(request, session_id, channel)
 
@@ -490,8 +513,14 @@ async def http_regen(request: Request, session_id: str,
         await op._update_content(session_id, user_id, channel, new_messages,
                                  expect_count=len(messages))
 
+        # 回传完整 content（含 image/file 附件块），供前端原样回灌
+        # POST /api/console/chat；_get_user_text 只取文本会丢附件。
         return {"success": True, "deleted": deleted, "remaining": len(new_messages),
-                "rewound_message": user_text}
+                "rewound_message": user_text,
+                "rewound_content": get_user_content(messages[user_idx]),
+                # 回传宿主验证过的真实身份，前端据此发 /console/chat，
+                # 不再依赖已废弃的 window.currentUserId/currentChannel。
+                "user_id": user_id, "channel": channel}
     except SessionChangedError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
@@ -522,6 +551,9 @@ async def http_fork(request: Request, session_id: str,
     SSE 断开而后台 run 仍在跑，状态混乱——fork 与破坏性操作同样需要先停。
     """
     try:
+        # 前端 window.current* 已废弃恒兜底；从宿主 ChatSpec 解析真实身份
+        user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
+
         # 方案 B：先停止源会话的流式输出（幂等），保证分叉快照确定
         await _stop_session_stream(request, session_id, channel)
 
@@ -594,6 +626,9 @@ async def http_delete_message(request: Request, session_id: str,
     入口先停止该会话运行中的流式输出（方案 B），写回前做 expect_count 并发校验。
     """
     try:
+        # 前端 window.current* 已废弃恒兜底；从宿主 ChatSpec 解析真实身份
+        user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
+
         # 方案 B：破坏性操作前先停止目标会话的流式输出（幂等）
         await _stop_session_stream(request, session_id, channel)
 
@@ -655,6 +690,9 @@ async def http_get_message(request: Request, session_id: str,
         )
 
     try:
+        # 前端 window.current* 已废弃恒兜底；从宿主 ChatSpec 解析真实身份
+        user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
+
         ws_dir = await _get_workspace_dir(request)
         op = _ensure_operator(ws_dir)
 
@@ -700,6 +738,9 @@ async def http_session_info(request: Request, session_id: str, user_id: str = Qu
                              channel: str = Query(default="console")):
     """获取会话信息。"""
     try:
+        # 前端 window.current* 已废弃恒兜底；从宿主 ChatSpec 解析真实身份
+        user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
+
         ws_dir = await _get_workspace_dir(request)
         op = _ensure_operator(ws_dir)
         messages = await op.get_messages(session_id, user_id, channel)

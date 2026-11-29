@@ -2,6 +2,169 @@
 
 本文件记录 qwenpaw-plugin-session-tools 的所有重要变更。
 
+## [2.6.5] - 2026-11-29
+
+### Fixed（多路复审 → 逐条抽验后采纳，附件边界形态补全）
+- 🔴 **英文提示形态无法重建**：宿主 `message_processing.py:134` 在英文配置下产出
+  `User uploaded a file "x", downloaded to <path>`，旧正则只认中文/system-reminder，
+  附件静默丢失。正则加英文分支。
+- 🟠 **中文带引号文件名漏配**：宿主带 name 时产出 `用户上传文件 "名"，已经下载到 ...`，
+  旧正则不容纳引号文件名 → 漏配。正则加 `(?:\s+"[^"]*")?`。
+- 🟠 **路径含空格被截断**：`(\S+?)` 在空格处截断 → 路径错误。改为 `(.+?)` 取到行尾。
+- 🟠 **image(source.url) 被原样保留后遭宿主丢弃**：宿主 image 分支只读顶层
+  image_url，不读 source.url。现按 source.url 重建。
+- 🟠 **data(url) 与占位符重复生成两个附件块**：去重 key 的 URL 先归一化
+  （解码/去 file:// 前缀/去前导 //统一分隔符），避免 /C:/ 与 C:/ 判成两个。
+- 🟠 **扩展名分型集合不全**：image 补 heic/heif/avif/tif/ico，video 补 m4v/mpeg/
+  mpg/flv/3gp，audio 补 opus/wma/aiff/amr（对齐宿主支持）。
+- 🟠 **regen 缺 client_message_id**：新消息无 turn_state（真实会话实锤）；
+  sendBody 的 input[0] 补 `metadata.qwenpaw_client_message_id`（crypto.randomUUID），
+  与网页发送对齐。
+- 无标识块不去重（防误删）；尾点剥离限定 system-reminder 形态。
+
+### Added
+- 🧪 测试 82 → 87：英文/带引号中文/空格路径/image source.url/去重各一例（均用真实宿主形态）。
+
+### Notes
+- 文档路过期描述已修：README 附件回灌说明、get_user_content docstring、测试命名。
+- 另两路（wire/卫生）零 HIGH；未 commit、临时产物遗留按规约不动/已记。
+
+## [2.6.4] - 2026-11-29
+
+### Fixed（网页发送 vs API 发送差异）
+- 🔴 **图片 regen 后模型看不到**：宿主网页发送路径 `ri()` 按 MIME 分型——图片
+  是 `type:image`+`image_url`、视频/音频各有字段，其余才是 `type:file`。
+  v2.6.3 把所有附件一律重建为 `type:file`，而宿主 file 分支把 media_type
+  硬编码成 `application/octet-stream`（模型认不出图像），image 分支才会用
+  mimetypes 猜出 `image/jpeg`。改为按扩展名分型重建：图片→image 块、
+  视频→video、音频→audio、其余→file，与网页发送完全一致。
+- 去重 key 覆盖 image_url / video_url / audio data 字段。
+
+### Added
+- 🧪 测试仍 82：两个真实会话图片夹具预期由 file 块改为 image 块。
+
+## [2.6.3] - 2026-11-29
+
+### Fixed（真实会话取证 → 附件回灌彻底重写）
+- 🔴 **附件修复此前对该版本实际无效**：真实会话（chat `ae9465d0-...`）取证发现
+  QwenPaw 2.3 把上传附件以 `type:data`(base64) 内联在 content、旁边配一句
+  「用户上传文件，已经下载到 C:\...\media\<uuid>_<name>」文本占位符，
+  **metadata 里没有** `qwenpaw_original_user_content`（v2.6.2 依赖它，故失效）。
+  原样回灌的 data 块被宿主 `_request_input_to_msgs` 丢弃（无 data 分支），
+  只剩文本占位符 → 界面看不到附件、模型读不到文件。
+- 🛠️ **重写 `get_user_content`**：从文本占位符提取已上传媒体路径，重建
+  `type:file` + `file_url`(本地路径) + `file_name`(去 uuid 前缀) 块；宿主
+  `_ensure_url_scheme` 自动把本地路径拼成 `file://`，**无需重新上传**、文件不重复。
+  data 块（无 url 的 base64）跳过不回灌；文本占位符不再当用户输入发给模型；
+  metadata 原始块形态仍优先兼容；去重防 data 块与占位符重复生成。
+- ⚠️ 撤销 v2.5.9 的 `file_name→filename` 归一化：宿主 file 分支读的是 `file_name`。
+
+### Added
+- 🧪 测试 79 → 82：新增真实会话形态夹具（idx14 data+占位符、idx16 纯占位符、
+  system-reminder file:/// URL 编码），均断言重建出正确的 `file_name`/`file_url`。
+
+## [2.6.2] - 2026-11-29
+
+### Fixed（四路最终交叉复审 → 逐条抽验后采纳）
+- 🔴 **H1 附件回灌读错数据源（严重）**：宿主把用户上传的原始 content（含 file/image
+  块）存进 `metadata.qwenpaw_original_user_content`，`content` 里只剩 `<system-reminder>`
+  与「已下载到...」文本占位符。旧 `get_user_content` 只读 `content` → 附件全丢，
+  且把系统提示当用户输入回灌。改为优先读 metadata 原始块、回退 content；
+  测试夹具改为真实会话形态，并新增无 metadata 回退测试。
+- 🔐 **M1 身份加固扩展到所有端点**：`_resolve_identity` 原先只用于 regen，现补齐
+  rewind / fork / delete / get_message / session_info，统一从宿主 ChatSpec 解析真实身份。
+
+### Notes
+- 复审 M2（无过滤回退跨用户歧义）、L1（client_message_id 缺失）为非阻塞边界，记录不改。
+- 文档路 M1/L1/L2 已修：README 按钮表两处写反、前端注释过期、MEMORY 头部人工时间戳删除。
+- 测试 78 → 79。
+
+## [2.6.1] - 2026-11-29
+
+### Added
+- 🔄 **用户气泡也加入 regen 按钮**：用户消息气泡（`chat.requestActions.add()`）
+  新增 🔄，与助手气泡共用同一 `http_regen` 端点。用户气泡点按时 `role="user"`，
+  后端从该位置往前找用户消息，命中的就是它自己，回灌其文本 + 完整附件后
+  重新生成——无需改后端。confirm 文案改为对两类气泡都准确的表述。
+
+### Notes
+- 纯前端 + 文档改动，测试仍 78 例。
+
+## [2.6.0] - 2026-11-29
+
+### Added / Fixed（M2 加固）
+- 🔐 **身份不再靠前端兜底**：前端 `window.currentUserId` / `currentChannel` 已废弃、
+  恒返回 default/console。新增 `session_ops.resolve_identity()`：从宿主 ChatManager
+  的 ChatSpec 解析真实 `(user_id, channel)`——先带 user_id 过滤查（用户隔离），
+  查不到再不带过滤查一次（纠正前端错兜底），未注册则降级请求参数。后端
+  `http_regen` 用它解析并回传，前端 `POST /console/chat` 用回传值发送。
+- 🧪 测试 73 → 78：新增 `TestResolveIdentity` 5 例（ChatSpec 解析 / 无 chat 降级 /
+  错 user_id 重试 / 查询异常降级 / 无 ChatManager）。
+
+### Notes
+- **purge 全量清 pending 的副作用（已确认接受）**：多会话并发时，会话 B 的
+  回退/删除会清掉会话 A 在途的 `qwenpaw_pending_user_msg_*`；A 的消息仍随 SSE
+  写入 session 文件、刷新可恢复，仅可能短暂影响在途气泡显示。不按 alias 精确清
+  的原因：宿主 pending key 的 id 是 `[agentId, sessionId]` 或 `[realId, sessionId]`，
+  而 realId（`getRealIdForSession`）未暴露给插件，精确清必然漏 realId 导致
+  假气泡复活。
+
+## [2.5.9] - 2026-11-29
+
+### Fixed（三路无上下文复审 → 逐条抽验后采纳）
+- 🐛 **regen 发送检查 HTTP 响应状态**：原先 fire-and-forget + `.catch` 只捕获网络错误，
+  401/409/400 会静默失败（此时用户消息已被 regen 删除）→ 现在 `resp.ok` 为假时
+  明确提示状态码，避免「已回退但没发、页面静默刷新」。
+- 🐛 **附件 file 块字段名归一化**：宿主 UI 上传写 `file_name`、schema 读 `filename`，
+  `get_user_content` 补 `filename = filename or file_name`，避免回灌时文件名
+  退化成 URL 末段。
+
+### Notes
+- 复审 H1 的「token 来源错误」子项经抽验**驳回**（宿主 `WFe()` 确实挂了
+  `getApiToken: go`），仅采纳「缺响应状态检查」部分。
+- 复审 M2（`window.currentUserId` / `currentChannel` 恒为兜底值）**暂不改代码**：
+  当前 default/console 部署下兜底值正确，宿主未暴露更可靠的身份 API；
+  多 user / 多 agent 场景需复检。
+- 同步用例 72 → 73；README 安装版本同步 v2.5.9；演练脚本硬编码用户名改 `Path.home()`。
+
+## [2.5.8] - 2026-11-29
+
+### Fixed
+- 🐛 **回退/删除后末尾残留"不存在的气泡"**：新版 QwenPaw 会把待发送用户消息按
+  多个 id（chat id / session id / realId）分别写 `qwenpaw_pending_user_msg_<id>`，
+  旧 purge 只清两个 id，漏掉的 key 在 reload 后复活成气泡。改为枚举两种 storage
+  的全部 key，凡 `qwenpaw_pending_user_msg_` 前缀一律清除。
+- 🔧 React 内存清理：fiber 遍历上限 4000 → 8000（新版组件树更大）；去掉新版
+  无效的 `clearSessionMessages(undefined)` 调用；`setMessages([])` 保留（新版
+  语义正确，只清当前会话内存消息）。
+
+### Notes
+- 🛡️ **草稿不受影响**：`qwenpaw_chat_input_draft_*`（输入框未发送文本，localStorage
+  原生恢复）与 `qwenpaw_pending_new_chat`（新会话 pending composer armed 标志）
+  明确不碰——前缀独立，清残留不会丢草稿。
+- 纯前端改动，regen / 附件修复（v2.5.7）不变。
+
+## [2.5.7] - 2026-11-29
+
+### Fixed
+- 🐛 **regen 在 QwenPaw 2.3+ 只回填不发送**：新版前端 bundle 已无
+  `qwenpaw-sender-input` / `qwenpaw-sender-actions-btn` 类名（实测零命中），
+  旧 DOM 回填 + 模拟点击方案整体失效。改为 regen 成功后直接 `POST /api/console/chat`
+  （官方 SSE 发送接口），绕开不稳定的聊天窗按钮定位；认证沿用 Bearer token +
+  `X-Agent-Id` 多 agent 头。
+- 🐛 **regen 丢失提问附件**：`http_regen` 原先只回传 `_get_user_text()` 的纯文本，
+  前端回填后附件随用户消息删除而丢失。新增 `session_ops.get_user_content()` 提取完整
+  content 块（含 `image_url` / `file_url`），通过 `rewound_content` 回传并原样回灌。
+
+### Added
+- 🧪 测试 65 → 72 用例：`get_user_content` 覆盖纯文本 / 图片附件 / 文件附件 /
+  混合块 / 旧格式 list 包装 / 异常形状安全降级。
+
+### Notes
+- 发送走的 `session_id` 与前端 `getCurrentSessionId()`（effective session id）一致，
+  不会发错会话；SSE 断连后宿主后台继续 run，页面 reload 经 reconnect 接回。
+- 附件沿用会话文件里已上传的 media 路径，无需重新上传。
+
 ## [2.5.6] - 2026-11-11
 
 ### Added

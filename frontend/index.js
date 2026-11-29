@@ -144,18 +144,27 @@
    */
   function purgeMessageCache(sessionId) {
     try {
-      // ① 清 pending 用户消息（双存储 + 双 key + 兜底收集）
-      var sids = [];
-      if (sessionId) sids.push(sessionId);
-      try {
-        var m = window.location.pathname.match(/\/chat\/([^/?#]+)/);
-        if (m && m[1] && sids.indexOf(m[1]) < 0) sids.push(m[1]);
-      } catch (_) {}
+      // ① 清 pending 用户消息：新版 QwenPaw 按多个 id（chat id / session id / realId）
+      //    分别写 qwenpaw_pending_user_msg_<id>，旧版只清两个 id 会漏，reload 后
+      //    漏掉的 key 复活成"不存在的气泡"。改为枚举前缀全量清除。
+      //    ⚠️ 绝不碰 qwenpaw_chat_input_draft_*（输入框草稿，需跨刷新保留）与
+      //    qwenpaw_pending_new_chat（新会话草稿的 armed 标志）。
+      var PENDING_PREFIX = "qwenpaw_pending_user_msg_";
       var stores = [window.localStorage, window.sessionStorage];
-      for (var si = 0; si < sids.length; si++) {
-        for (var st = 0; st < stores.length; st++) {
-          try { stores[st].removeItem("qwenpaw_pending_user_msg_" + sids[si]); } catch (_) {}
-        }
+      var removed = 0;
+      for (var st = 0; st < stores.length; st++) {
+        var store = stores[st];
+        try {
+          var keys = [];
+          for (var ki = 0; ki < store.length; ki++) {
+            var k = store.key(ki);
+            if (k && k.indexOf(PENDING_PREFIX) === 0) keys.push(k);
+          }
+          for (var kj = 0; kj < keys.length; kj++) {
+            store.removeItem(keys[kj]);
+            removed++;
+          }
+        } catch (_) {}
       }
 
       // ② 清 React 内存消息 store（fiber 树遍历，步数上限防大页面卡顿）
@@ -169,7 +178,7 @@
       var purged = false;
       var seen = 0;
       (function walk(fiber) {
-        if (!fiber || seen++ > 4000 || purged) return;
+        if (!fiber || seen++ > 8000 || purged) return;
         var props = fiber.memoizedProps;
         if (props && typeof props === "object") {
           var v = props.value;
@@ -177,7 +186,6 @@
               typeof v.setMessages === "function") {
             try {
               v.clearSessionMessages(sessionId || "");
-              v.clearSessionMessages(undefined);
               v.setMessages([]);
               purged = true;
             } catch (_) {}
@@ -189,7 +197,7 @@
         while (sibling && !purged) { walk(sibling); sibling = sibling.sibling; }
       })(rootEl[fiberKey]);
 
-      if (DEBUG) console.log("[" + PLUGIN_NAME + "] purgeMessageCache:", purged);
+      if (DEBUG) console.log("[" + PLUGIN_NAME + "] purgeMessageCache:", purged, "pending cleared:", removed);
     } catch (e) {
       if (DEBUG) console.warn("[" + PLUGIN_NAME + "] purge failed:", e);
     }
@@ -348,11 +356,11 @@
             if (result && result.success) {
               showToast("⏪ 已回退", "success");
               if (result.rewound_message) {
-                // 尝试将消息填入输入框
+                // 回填输入框（新版已无 .qwenpaw-sender-content，跟随官方 [class*="sender"] textarea 定位）
                 try {
-                  var inputEl = document.querySelector(".qwenpaw-sender-content");
+                  var inputEl = document.querySelector('[class*="sender"] textarea');
                   if (inputEl && !inputEl.value) {
-                    inputEl.value = result.rewound_message;
+                    var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set; setter.call(inputEl, result.rewound_message);
                     inputEl.dispatchEvent(new Event("input", { bubbles: true }));
                   }
                 } catch (_) {}
@@ -513,8 +521,8 @@
   }
 
   /**
-   * 创建重新生成按钮 — 仅助手消息
-   * 先 rewind 到该消息，再把最后用户消息填入输入框并触发发送
+   * 创建重新生成按钮 — 用户 / 助手气泡均可用
+   * 回退到该用户消息，POST /api/console/chat 原样重发（含附件）
    * @returns {Object} ChatActionSpec
    */
   function makeRegenButton() {
@@ -547,7 +555,7 @@
         var userInfo = getUserSessionInfo();
         var originalId = getOriginalId(ctx);
 
-        if (!confirm("确认要重新生成该助手消息吗？")) return;
+        if (!confirm("确认要重新生成这条消息对应的回复吗？")) return;
 
         var role = getBubbleRole(ctx);
         var params = {
@@ -574,47 +582,52 @@
         callApi("POST", "/session-tools/session/" + encodeURIComponent(sessionId) + "/regen", params).then(function (result) {
           if (result && result.success) {
             showToast("🔄 已回退，正在重新发送...", "success");
-            // 把文本填入输入框并触发发送
-            // 注意：QwenPaw 输入框是 React 受控组件，需要用 native setter 技巧
-            try {
-              var inputEl = document.querySelector("textarea.qwenpaw-sender-input");
-              if (inputEl) {
-                // 使用原生 setter 绕过 React value 代理
-                var nativeSetter = Object.getOwnPropertyDescriptor(
-                  window.HTMLTextAreaElement.prototype, "value"
-                ).set;
-                nativeSetter.call(inputEl, result.rewound_message || "");
-                inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-
-                // 轮询等待发送按钮可用，最多等 1 秒
-                var maxAttempts = 10;
-                var attempt = 0;
-                (function tryClick() {
-                  var sendBtn = document.querySelector("button.qwenpaw-sender-actions-btn");
-                  if (sendBtn && !sendBtn.disabled) {
-                    // 先模拟 Enter 键提交（兼容 Chrome 133 等旧版 React 事件系统）
-                    inputEl.dispatchEvent(new KeyboardEvent("keydown", {
-                      key: "Enter",
-                      code: "Enter",
-                      keyCode: 13,
-                      which: 13,
-                      bubbles: true,
-                      cancelable: true,
-                    }));
-                    // 兜底：点击按钮
-                    setTimeout(function() {
-                      sendBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-                    }, 50);
-                    setTimeout(function () { refreshPage(sessionId, false); }, 1500);
-                  } else if (attempt < maxAttempts) {
-                    attempt++;
-                    setTimeout(tryClick, 100);
-                  } else {
-                    console.log("[" + PLUGIN_NAME + "] 发送按钮在 1 秒内未就绪");
-                  }
-                })();
+            // QwenPaw 2.3+ 前端已无 qwenpaw-sender-input / qwenpaw-sender-actions-btn
+            // 类名，DOM 回填 + 模拟点击方案整体失效。改走官方 HTTP API 直接发送：
+            // 既绕开不稳定的聊天窗按钮定位，又能把完整 content（含附件）原样回灌。
+            var content = result.rewound_content;
+            if (!Array.isArray(content) || content.length === 0) {
+              content = [{ type: "text", text: result.rewound_message || "" }];
+            }
+            var sendBody = {
+              session_id: sessionId,
+              // 用后端从 ChatSpec 解析并验证过的真实身份；不再依赖已废弃的
+              // window.currentUserId/currentChannel（多用户部署会发错 chat）。
+              user_id: result.user_id || userInfo.user_id,
+              channel: result.channel || userInfo.channel || "console",
+              // 带 client_message_id，宿主 stamp_console_turn 才会写 turn_state，
+              // 否则 regen 出的消息缺回合状态（与网页发送路径对齐）
+              input: [{ role: "user", content: content,
+                        metadata: { qwenpaw_client_message_id:
+                          (window.crypto && crypto.randomUUID)
+                            ? crypto.randomUUID()
+                            : String(Date.now()) } }],
+              stream: true,
+            };
+            var sendHeaders = { "Content-Type": "application/json" };
+            var token = getApiToken();
+            if (token) sendHeaders["Authorization"] = "Bearer " + token;
+            var host = window.QwenPaw && window.QwenPaw.host;
+            if (host && typeof host.getSelectedAgentId === "function") {
+              var agentId = host.getSelectedAgentId();
+              if (agentId) sendHeaders["X-Agent-Id"] = agentId;
+            }
+            fetch(getApiUrl("/console/chat"), {
+              method: "POST",
+              headers: sendHeaders,
+              body: JSON.stringify(sendBody),
+            }).then(function (resp) {
+              // HTTP 4xx/5xx 不会让 fetch reject——必须显式查状态，
+              // 否则 401/409/400 会静默失败（此时用户消息已被 regen 删除）。
+              if (!resp.ok) {
+                showToast("重新生成失败：发送返回 " + resp.status +
+                  "（消息已回退，请手动重发或刷新）", "error");
               }
-            } catch (_) {}
+            }).catch(function (e) {
+              console.error("[" + PLUGIN_NAME + "] regen send failed:", e);
+              showToast("重新发送失败: " + e, "error");
+            });
+            setTimeout(function () { refreshPage(sessionId, false); }, 1500);
           } else {
             var detail = result ? (result.detail || JSON.stringify(result)) : "未知错误";
             showToast("重新生成失败: " + detail, "error");
@@ -852,7 +865,10 @@
     }
 
     try {
-      // 用户消息气泡按钮：⏪ 🍴
+      // 用户消息气泡按钮：🔄 ⏪ 🍴
+      // regen 对用户气泡同样有效：后端从该用户消息位置往前找，命中的就是它自己，
+      // 回灌其文本+完整附件后重新生成（与助手气泡走同一端点）。
+      chat.requestActions.add(PLUGIN_NAME, makeRegenButton());
       chat.requestActions.add(PLUGIN_NAME, makeRewindButton());
       chat.requestActions.add(PLUGIN_NAME, makeForkButton());
       if (DEBUG) {

@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, r"D:\Data\github_repo\qwenpaw-plugin-session-tools")
 from session_ops import _copy_history_rows, _remap_scroll_index
 
-REAL_DB = Path(r"C:\Users\TWD\.qwenpaw\workspaces\default\history.db")
+REAL_DB = Path.home() / ".qwenpaw" / "workspaces" / "default" / "history.db"
 PARENT = "1792351730741-iz0fipe"   # 库里最大的会话（1840 行）
 FORK = "fork-drill-test.000"
 

@@ -5,12 +5,19 @@
     pytest test_find_message.py -v
 """
 
+import json
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
-from session_ops import SessionOperator, find_turn_end, find_turn_user
+from session_ops import (
+    SessionOperator,
+    find_turn_end,
+    find_turn_user,
+    get_user_content,
+    resolve_identity,
+)
 
 LOCAL_TZ = timezone(timedelta(hours=8), "Asia/Shanghai")
 
@@ -1245,3 +1252,226 @@ class TestRemapMalformedIndex:
         assert _remap_scroll_index(scroll, {1: 2}, "f") == 0
         scroll = {"index": {"session_id": "p", "tiers": [None, "x"]}}
         assert _remap_scroll_index(scroll, {1: 2}, "f") == 0
+
+
+class TestGetUserContent:
+    """regen 回灌：提取完整 content（含附件），兼容新旧消息格式。"""
+
+    def test_plain_text_string(self):
+        assert get_user_content({"content": "hello"}) == [
+            {"type": "text", "text": "hello"}
+        ]
+
+    def test_empty_content(self):
+        assert get_user_content({"content": ""}) == []
+        assert get_user_content({"content": []}) == []
+
+    def test_text_plus_image_attachment(self):
+        msg = {"content": [
+            {"type": "text", "text": "看图"},
+            {"type": "image", "image_url": "/media/a.png"},
+        ]}
+        assert get_user_content(msg) == msg["content"]
+
+    def test_text_plus_file_attachment(self):
+        # 真实会话形态：原始附件块在 metadata.qwenpaw_original_user_content，
+        # content 里只有 system-reminder / 下载提示等文本占位符。
+        msg = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "看文件"},
+                {"type": "text", "text": "<system-reminder>An attached file named 'a.pdf' is saved.</system-reminder>"},
+                {"type": "text", "text": '用户上传文件 "a.pdf"，已经下载到 /media/a.pdf'},
+            ],
+            "metadata": {
+                "qwenpaw_original_user_content": [
+                    {"type": "text", "text": "看文件"},
+                    {"type": "file", "file_name": "a.pdf", "file_url": "/media/a.pdf"},
+                ]
+            },
+        }
+        out = get_user_content(msg)
+        assert len(out) == 2
+        assert out[0] == {"type": "text", "text": "看文件"}
+        # 宿主 file 分支读 file_name（不是 filename），metadata 原始块原样保留
+        assert out[1]["file_name"] == "a.pdf"
+        assert out[1]["file_url"] == "/media/a.pdf"
+        assert "<system-reminder>" not in json.dumps(out, ensure_ascii=False)
+
+    def test_falls_back_to_content_without_metadata(self):
+        msg = {"content": [
+            {"type": "text", "text": "纯文本"},
+            {"type": "image", "image_url": "/media/x.png"},
+        ]}
+        assert get_user_content(msg) == msg["content"]
+
+    def test_existing_filename_not_overridden(self):
+        block = {"type": "file", "filename": "real.pdf",
+                 "file_name": "other.pdf", "file_url": "/media/x"}
+        out = get_user_content({"content": [block]})
+        assert out[0]["filename"] == "real.pdf"
+
+    def test_old_format_list_wrapped(self):
+        inner = {"content": [
+            {"type": "text", "text": "x"},
+            {"type": "image", "image_url": "/media/x.png"},
+        ]}
+        assert get_user_content([inner, {}]) == inner["content"]
+
+    def test_non_dict_blocks_dropped(self):
+        msg = {"content": [{"type": "text", "text": "x"}, "junk", None]}
+        assert get_user_content(msg) == [{"type": "text", "text": "x"}]
+
+    def test_bad_shape_safe(self):
+        assert get_user_content(None) == []
+        assert get_user_content([]) == []
+        assert get_user_content("junk") == []
+        assert get_user_content({"content": 123}) == []
+
+    def test_real_2_3_placeholder_rebuilt_to_file_block(self):
+        """真实会话 idx16：附件只剩下载提示文本，需重建为 file 引用块。"""
+        path = r"C:\Users\test\.qwenpaw\workspaces\default\media\eca00743a6604ca6b476a1fe51a76ce9_小玲.jpg"
+        msg = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "我们来测试 会话工具，你只需回复ok9"},
+                {"type": "text", "text": "用户上传文件，已经下载到 " + path},
+            ],
+            "metadata": {"qwenpaw_tag": "external_user_query"},
+        }
+        out = get_user_content(msg)
+        assert len(out) == 2
+        assert out[0] == {"type": "text", "text": "我们来测试 会话工具，你只需回复ok9"}
+        # 图片必须重建为 image 块（宿主 image 分支才会猜出 image/jpeg，
+        # 模型才能看到；file 分支是 octet-stream 认不出）
+        assert out[1]["type"] == "image"
+        assert out[1]["image_url"] == path
+        assert "已经下载到" not in json.dumps(out, ensure_ascii=False)
+
+    def test_real_2_3_data_block_plus_placeholder_no_duplicate(self):
+        """真实会话 idx14：base64 data 块 + 下载提示 → 单个 file 块，不重复。"""
+        path = r"C:\Users\test\.qwenpaw\workspaces\default\media\2e5eef73a92b47718bee6dc66b72cd96_小栖.jpeg"
+        msg = {
+            "content": [
+                {"type": "text", "text": "我们来测试 会话工具，你只需回复ok8"},
+                {"type": "data", "source": {
+                    "type": "base64", "data": "/9j/4AAQ...", "media_type": "image/jpeg",
+                }},
+                {"type": "text", "text": "用户上传文件，已经下载到 " + path},
+            ],
+        }
+        out = get_user_content(msg)
+        assert len(out) == 2
+        assert out[0]["text"] == "我们来测试 会话工具，你只需回复ok8"
+        assert sum(1 for b in out if b.get("type") == "image") == 1
+        assert out[1]["image_url"] == path
+        assert not any(b.get("type") == "data" for b in out)
+
+    def test_system_reminder_file_url_rebuilt(self):
+        """旧会话 system-reminder 的 file:/// URL 形态也能重建。"""
+        msg = {"content": [
+            {"type": "text", "text": "看报告"},
+            {"type": "text", "text": "<system-reminder>An attached file named '报告.txt' is saved into file:///C:/x/media/0123456789abcdef0123456789abcdef_%E6%8A%A5%E5%91%8A.txt.</system-reminder>"},
+        ]}
+        out = get_user_content(msg)
+        assert len(out) == 2
+        assert out[1]["type"] == "file"
+        assert out[1]["file_name"] == "报告.txt"
+
+
+    def test_english_upload_hint_rebuilt(self):
+        """英文提示 User uploaded a file ... downloaded to <path>（H1）。"""
+        msg = {"content": [{"type": "text", "text":
+                            'User uploaded a file "a.jpg", downloaded to C:\\media\\a.jpg'}]}
+        out = get_user_content(msg)
+        assert len(out) == 1 and out[0]["type"] == "image"
+        assert out[0]["image_url"] == "C:\\media\\a.jpg"
+
+    def test_quoted_chinese_filename_hint(self):
+        """中文提示带引号文件名：用户上传文件 "报告.txt"，已经下载到 ...（M1）。"""
+        msg = {"content": [{"type": "text", "text":
+                            '用户上传文件 "报告.txt"，已经下载到 C:\\media\\uuid_报告.txt'}]}
+        out = get_user_content(msg)
+        assert len(out) == 1 and out[0]["type"] == "file"
+        assert out[0]["file_url"] == "C:\\media\\uuid_报告.txt"
+
+    def test_path_with_spaces_not_truncated(self):
+        """路径含空格不能被截断（M3）。"""
+        msg = {"content": [{"type": "text", "text":
+                            "用户上传文件，已经下载到 C:\\Users\\tester\\my docs\\report.pdf"}]}
+        out = get_user_content(msg)
+        assert len(out) == 1
+        assert out[0]["file_url"] == "C:\\Users\\tester\\my docs\\report.pdf"
+
+    def test_image_with_source_url_rebuilt(self):
+        """image 块 source.url 必须重建，否则宿主不读、附件丢失（M5）。"""
+        msg = {"content": [{"type": "image", "source": {
+            "type": "url", "url": "C:\\media\\uuid_pic.png"}}]}
+        out = get_user_content(msg)
+        assert out[0]["type"] == "image"
+        assert out[0]["image_url"] == "C:\\media\\uuid_pic.png"
+        assert "source" not in out[0]
+
+    def test_data_url_and_hint_deduped(self):
+        """data(source.url) 与占位符指向同一文件 → 只一个块（M2）。"""
+        msg = {"content": [
+            {"type": "data", "source": {"type": "url", "url": "file:///C:/media/uuid_x.txt"}},
+            {"type": "text", "text": "用户上传文件，已经下载到 /C:/media/uuid_x.txt"},
+        ]}
+        out = get_user_content(msg)
+        assert len(out) == 1
+        assert out[0]["file_url"].lstrip("/").replace("\\", "/") == "C:/media/uuid_x.txt"
+
+
+
+
+class TestResolveIdentity:
+    """身份加固：从 ChatSpec 解析真实 (user_id, channel)，不靠前端兜底。"""
+
+    @pytest.mark.asyncio
+    async def test_resolves_from_chatspec(self):
+        cm = MagicMock()
+        cm.get_chat_id_by_session = AsyncMock(return_value="chat-uuid")
+        cm.get_chat = AsyncMock(
+            return_value=MagicMock(user_id="alice", channel="wechat")
+        )
+        assert await resolve_identity(cm, "sid", "default", "console") == (
+            "alice", "wechat"
+        )
+
+    @pytest.mark.asyncio
+    async def test_no_chat_falls_back(self):
+        cm = MagicMock()
+        cm.get_chat_id_by_session = AsyncMock(return_value=None)
+        assert await resolve_identity(cm, "sid", "default", "console") == (
+            "default", "console"
+        )
+
+    @pytest.mark.asyncio
+    async def test_wrong_frontend_uid_retried_without_filter(self):
+        calls = []
+
+        async def fake_lookup(**kw):
+            calls.append(kw)
+            return None if "user_id" in kw else "chat-uuid"
+
+        cm = MagicMock()
+        cm.get_chat_id_by_session = fake_lookup
+        cm.get_chat = AsyncMock(
+            return_value=MagicMock(user_id="alice", channel="console")
+        )
+        assert await resolve_identity(cm, "sid", "default", "console") == (
+            "alice", "console"
+        )
+        assert calls[0]["user_id"] == "default"
+        assert "user_id" not in calls[1]
+
+    @pytest.mark.asyncio
+    async def test_lookup_exception_falls_back(self):
+        cm = MagicMock()
+        cm.get_chat_id_by_session = AsyncMock(side_effect=RuntimeError("boom"))
+        assert await resolve_identity(cm, "sid", "u", "c") == ("u", "c")
+
+    @pytest.mark.asyncio
+    async def test_no_chat_manager(self):
+        assert await resolve_identity(None, "sid", "u", "c") == ("u", "c")
