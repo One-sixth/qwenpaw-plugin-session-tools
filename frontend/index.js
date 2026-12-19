@@ -1,20 +1,14 @@
 /**
  * QwenPaw 会话增强工具 — 前端 UI（QwenPaw 2.x 版本）
  *
- * ★ 消息定位策略（2026-08-14 增强 / 2026-11-10 v2.5.0 / 2026-11-11 v2.5.3 更新）：
- *   优先使用 original_id（精确 UUID 匹配），不可用时回退到 created_at
- *   按角色定位（role 由 getBubbleRole 从 ctx.data 判断）：
- *   - assistant：区间匹配（created_at ~ completed_at 自适应区间，v2.5.3）；
- *     completed_at 缺失或为空直接报错提示开发者（正常情况下必存在）
- *   - user：渐进窗口匹配（±1s → ±2s → ±3s，每层先按气泡 role 过滤再判定）
+ * ★ 消息定位策略（v2.12.0 统一）：
+ *   只按 client_message_id 定位（= turn_id 剥 client: 前缀的裸 uuid，发送时前端即写入）。
+ *   original_id 由服务端回填、新消息到达时尚未就绪，已全面废弃；legacy JSON 路径已砍。
  *
- * 数据来源：
- *   - 用户气泡：ctx.data.input[0].metadata.original_id → session 文件 msg.id
- *   - 助手气泡：ctx.data.output[0].metadata.original_id → session 文件 msg.id
- *   - 兜底：ctx.data.created_at → find_message_by_created_at()
- *     （assistant 额外携带 ctx.data.completed_at 做区间终点）
- *   - 死区拦截（v2.5.4）：created_at 为 0（流式中刷新、消息未持久化）→
- *     直接提示等待刷新，不发后端请求
+ * 数据来源（getRegenClientId）：
+ *   - 用户气泡：ctx.data.input[0].metadata.qwenpaw_client_message_id
+ *   - 助手气泡：ctx.data.output[0].metadata.qwenpaw_transcript_position.turn_id 剥 client: 前缀
+ *   - 两者都无 → 提示"请等几秒后或刷新页面后重试"（唯一兜底）
  *
  * 历史方案（已废弃，注释保留供参考）：
  *   - message_id 注入方案：改 envelope.py / utils.py 注入 msg.id → 前端拿不到（已移除）
@@ -31,6 +25,35 @@
   // localStorage.removeItem('SessionTools.debug') 关闭后刷新
   const DEBUG = localStorage.getItem(PLUGIN_NAME + '.debug') === 'true';
   console.log("[" + PLUGIN_NAME + "] debug mode:", DEBUG);
+
+  // ── 跳过确认开关（自动化 / 环境注入用）────────────────────────────
+  // 破坏性操作（regen/rewind/delete）默认弹 confirm 二次确认；fork 已下线（v2.8.0）。
+  // 若"环境变量"为真则不弹框、直接执行，供自动化测试或受控环境使用。
+  // 读取来源（任一为真即生效，按优先级）：
+  //   1. window.SESSION_TOOLS_SKIP_CONFIRM        —— 宿主/脚本注入的全局环境变量
+  //   2. window.__ENV__.SESSION_TOOLS_SKIP_CONFIRM —— 宿主注入的环境变量对象
+  //   3. localStorage SessionTools.skipConfirm   —— 浏览器持久化开关（'true'）
+  //   4. URL 参数 ?st_skip_confirm=1             —— 一次性开关（测试最方便）
+  function isSkipConfirm() {
+    try {
+      if (window.SESSION_TOOLS_SKIP_CONFIRM === true ||
+          String(window.SESSION_TOOLS_SKIP_CONFIRM).toLowerCase() === "true" ||
+          window.SESSION_TOOLS_SKIP_CONFIRM === 1) return true;
+      if (window.__ENV__ && window.__ENV__.SESSION_TOOLS_SKIP_CONFIRM) {
+        var e = window.__ENV__.SESSION_TOOLS_SKIP_CONFIRM;
+        if (e === true || String(e).toLowerCase() === "true" || e === 1) return true;
+      }
+      if (localStorage.getItem(PLUGIN_NAME + '.skipConfirm') === 'true') return true;
+      var q = new URLSearchParams(window.location.search).get('st_skip_confirm');
+      if (q === '1' || q === 'true') return true;
+    } catch (_) {}
+    return false;
+  }
+  // 确认包装：开关为真时直接放行，否则弹原生 confirm
+  function confirmAction(message) {
+    return isSkipConfirm() || confirm(message);
+  }
+
 
   // ── 工具函数 ─────────────────────────────────────────────────────────
 
@@ -85,47 +108,47 @@
   }
 
   /**
-   * 从 ctx.data 中提取 original_id（消息 UUID，对应 session 文件 msg.id）
+   * 统一消息定位键：qwenpaw_client_message_id（传给后端抹除内核）。
    *
-   * 用户气泡：ctx.data.input[0].metadata.original_id
-   * 助手气泡：ctx.data.output[0].metadata.original_id
+   * v2.12.0 起是唯一路径：original_id 已废弃、legacy JSON 路径已砍。
+   * user 消息发送时前端即写入 client id（立即可用），助手消息从 turn_id 前缀提取本轮 user client id。
+   * 后端 find_turn_for_message(client_message_id=裸uuid) 精确定位 turn。
    *
-   * 优先使用 original_id 精确匹配，不可用时由调用方回退到 created_at。
-   *
-   * @param {Object} ctx - onClick 的上下文对象
-   * @returns {string|null} original_id 或 null
+   * 用户气泡：input[0].metadata.qwenpaw_client_message_id。
+   * 助手气泡：output[0].metadata.qwenpaw_transcript_position.turn_id = "client:<本轮 user client id>"，
+   *   去掉 client: 前缀即得。
+   * @returns {string|null}
    */
-  function getOriginalId(ctx) {
+  function getRegenClientId(ctx) {
     if (!ctx || !ctx.data) return null;
     var data = ctx.data;
-    // 用户气泡：input[0].metadata.original_id
+    // 用户气泡：input[0].metadata.qwenpaw_client_message_id（本轮 user client id）
     if (data.input && data.input[0] && data.input[0].metadata) {
-      var oid = data.input[0].metadata.original_id;
-      if (oid) return oid;
+      var cid = data.input[0].metadata.qwenpaw_client_message_id;
+      if (cid) return cid;
     }
-    // 助手气泡：output[0].metadata.original_id
+    // 助手气泡：output[0].metadata.qwenpaw_transcript_position.turn_id = "client:<本轮 user client id>"
+    // （实测：助手/tool 消息自身无 qwenpaw_client_message_id，但 turn_id 前缀带的就是本轮 user 的 client id）
     if (data.output && data.output[0] && data.output[0].metadata) {
-      var oid = data.output[0].metadata.original_id;
-      if (oid) return oid;
+      var pos = data.output[0].metadata.qwenpaw_transcript_position;
+      var tid = pos && typeof pos === "object" ? pos.turn_id : null;
+      if (typeof tid === "string" && tid.indexOf("client:") === 0) {
+        var fromTurn = tid.slice(7);  // 去掉 "client:"
+        if (fromTurn) return fromTurn;
+      }
     }
     return null;
   }
 
   /**
-   * 从 ctx.data 判断气泡角色（v2.5.0）
-   *
-   * 用户气泡含 input[0]，助手气泡含 output[0]。
-   * 该 role 传给后端做 created_at 渐进窗口匹配的角色过滤——
-   * 同一轮的 user/assistant 消息时间可能只差 1~3 秒，不筛角色会撞车 409。
-   *
-   * @param {Object} ctx - onClick 的上下文对象
-   * @returns {string} "user" / "assistant"，判断不了返回 ""
+   * 用户气泡的 content（v3.0 / P0 新会话回灌用）。
+   * 新会话后端无 JSON、也无法可靠按 id 查 transcript，前端直接用气泡自带 content。
+   * @returns {Array|null}
    */
-  function getBubbleRole(ctx) {
-    if (!ctx || !ctx.data) return "";
-    if (ctx.data.input && ctx.data.input.length > 0 && ctx.data.input[0]) return "user";
-    if (ctx.data.output && ctx.data.output.length > 0 && ctx.data.output[0]) return "assistant";
-    return "";
+  function getRegenContent(ctx) {
+    if (!ctx || !ctx.data || !ctx.data.input || !ctx.data.input[0]) return null;
+    var content = ctx.data.input[0].content;
+    return Array.isArray(content) && content.length > 0 ? content : null;
   }
 
   /**
@@ -278,8 +301,8 @@
    * @param {string} sessionId - 当前会话 ID（传给 purgeMessageCache）
    * @param {boolean} purge - 是否在 reload 前清宿主本地残留（v2.5.0）。
    *   rewind/delete 等破坏性操作传 true（默认）：清 pending_user_msg 与 React
-   *   内存消息 store，防旧气泡复活；fork/regen 传 false——regen 后续还有
-   *   模拟发送新消息，清缓存会干扰新 run 的流式渲染。
+   *   内存消息 store，防旧气泡复活；regen 传 false——regen 后续还有
+   *   模拟发送新消息，清缓存会干扰新 run 的流式渲染（fork 已下线）。
    */
   function refreshPage(sessionId, purge) {
     if (purge === undefined) purge = true;
@@ -294,8 +317,7 @@
   // ── 按钮创建 ─────────────────────────────────────────────────────────
 
   /**
-   * 创建回退按钮配置
-   * ★ 使用 ctx.data.created_at 定位消息 ★
+   * 创建回退按钮配置（按 client id 定位）
    * @returns {Object} ChatActionSpec
    */
   function makeRewindButton() {
@@ -308,19 +330,13 @@
           return;
         }
 
-        var createdAt = ctx.data.created_at;
-        if (createdAt === undefined || createdAt === null) {
-          showToast("ctx.data.created_at 不存在", "error");
+        // 唯一路径：client id（发送时前端即写入 metadata / turn_id 前缀剥离，立即可用）
+        var clientId = getRegenClientId(ctx);
+        if (!clientId) {
+          showToast("找不到消息 ID，请等几秒后或刷新页面后重试", "error");
           return;
         }
-        // v2.5.4：流式中刷新页面，气泡可能既无 original_id 且 created_at=0
-        // （消息尚未持久化）——任何定位方式都无效，直接提示等待，不发后端请求
-        if (Number(createdAt) === 0) {
-          showToast("找不到消息：agent 正在流式输出，请等回复完成后刷新网页再试", "error");
-          return;
-        }
-
-        if (!confirm("确认要回退到该消息（删除之后所有消息）吗？")) return;
+        if (!confirmAction("确认要回退到该消息（删除之后所有消息）吗？")) return;
 
         var sessionId = getSessionId();
         if (!sessionId) {
@@ -328,28 +344,12 @@
           return;
         }
         var userInfo = getUserSessionInfo();
-        var originalId = getOriginalId(ctx);
-        var role = getBubbleRole(ctx);
         var params = {
           session_id: sessionId,
           user_id: userInfo.user_id,
           channel: userInfo.channel,
-          created_at: String(createdAt),
-          role: role,
+          client_message_id: clientId,
         };
-        // v2.5.3：assistant 刷新前（无 original_id）走区间匹配，completed_at 必填
-        if (role === "assistant" && !originalId) {
-          var completedAt = ctx.data.completed_at;
-          if (completedAt === undefined || completedAt === null ||
-              String(completedAt).trim() === "") {
-            showToast("completed_at 缺失：官方可能修改了消息结构，请联系开发者检查", "error");
-            return;
-          }
-          params.completed_at = String(completedAt);
-        }
-        if (originalId) {
-          params.original_id = originalId;
-        }
 
         callApi("POST", "/session-tools/session/" + encodeURIComponent(sessionId) + "/rewind", params)
           .then(function (result) {
@@ -376,81 +376,7 @@
   }
 
   /**
-   * 创建分叉按钮配置
-   * ★ 使用 ctx.data.created_at 定位消息 ★
-   * @returns {Object} ChatActionSpec
-   */
-  function makeForkButton() {
-    return {
-      id: PLUGIN_NAME + ".fork",
-      icon: createIcon("🍴"),
-      onClick: function (ctx) {
-        if (!ctx || !ctx.data) {
-          showToast("ctx.data 为空", "error");
-          return;
-        }
-
-        var createdAt = ctx.data.created_at;
-        if (createdAt === undefined || createdAt === null) {
-          showToast("ctx.data.created_at 不存在", "error");
-          return;
-        }
-        // v2.5.4：流式中刷新页面，气泡可能既无 original_id 且 created_at=0
-        // （消息尚未持久化）——任何定位方式都无效，直接提示等待，不发后端请求
-        if (Number(createdAt) === 0) {
-          showToast("找不到消息：agent 正在流式输出，请等回复完成后刷新网页再试", "error");
-          return;
-        }
-
-        if (!confirm("确认要从此处分叉新会话吗？")) return;
-
-        var sessionId = getSessionId();
-        if (!sessionId) {
-          showToast("无法获取会话 ID", "error");
-          return;
-        }
-        var userInfo = getUserSessionInfo();
-        var originalId = getOriginalId(ctx);
-        var role = getBubbleRole(ctx);
-        var params = {
-          session_id: sessionId,
-          user_id: userInfo.user_id,
-          channel: userInfo.channel,
-          created_at: String(createdAt),
-          role: role,
-        };
-        // v2.5.3：assistant 刷新前（无 original_id）走区间匹配，completed_at 必填
-        if (role === "assistant" && !originalId) {
-          var completedAt = ctx.data.completed_at;
-          if (completedAt === undefined || completedAt === null ||
-              String(completedAt).trim() === "") {
-            showToast("completed_at 缺失：官方可能修改了消息结构，请联系开发者检查", "error");
-            return;
-          }
-          params.completed_at = String(completedAt);
-        }
-        if (originalId) {
-          params.original_id = originalId;
-        }
-
-        callApi("POST", "/session-tools/session/" + encodeURIComponent(sessionId) + "/fork", params)
-          .then(function (result) {
-            if (result && result.success) {
-              var name = result.session_name || "新会话";
-              showToast("🍴 已分叉: " + name + "，2秒后刷新", "success");
-              refreshPage(sessionId, false);
-            } else {
-              var detail = result ? (result.detail || JSON.stringify(result)) : "未知错误";
-              showToast("分叉失败: " + detail, "error");
-            }
-          });
-      },
-    };
-  }
-
-  /**
-   * 创建删除按钮配置
-   * ★ 使用 ctx.data.created_at 定位消息 ★
+   * 创建删除按钮配置（按 client id 定位）
    * @returns {Object} ChatActionSpec
    */
   function makeDeleteButton() {
@@ -463,19 +389,13 @@
           return;
         }
 
-        var createdAt = ctx.data.created_at;
-        if (createdAt === undefined || createdAt === null) {
-          showToast("ctx.data.created_at 不存在", "error");
+        // 唯一路径：client id（发送时前端即写入 metadata / turn_id 前缀剥离，立即可用）
+        var clientId = getRegenClientId(ctx);
+        if (!clientId) {
+          showToast("找不到消息 ID，请等几秒后或刷新页面后重试", "error");
           return;
         }
-        // v2.5.4：流式中刷新页面，气泡可能既无 original_id 且 created_at=0
-        // （消息尚未持久化）——任何定位方式都无效，直接提示等待，不发后端请求
-        if (Number(createdAt) === 0) {
-          showToast("找不到消息：agent 正在流式输出，请等回复完成后刷新网页再试", "error");
-          return;
-        }
-
-        if (!confirm("确认要删除该轮对话（用户消息+助手回复）吗？")) return;
+        if (!confirmAction("确认要删除该轮对话（用户消息+助手回复）吗？")) return;
 
         var sessionId = getSessionId();
         if (!sessionId) {
@@ -483,28 +403,12 @@
           return;
         }
         var userInfo = getUserSessionInfo();
-        var originalId = getOriginalId(ctx);
-        var role = getBubbleRole(ctx);
         var params = {
           session_id: sessionId,
           user_id: userInfo.user_id,
           channel: userInfo.channel,
-          created_at: String(createdAt),
-          role: role,
+          client_message_id: clientId,
         };
-        // v2.5.3：assistant 刷新前（无 original_id）走区间匹配，completed_at 必填
-        if (role === "assistant" && !originalId) {
-          var completedAt = ctx.data.completed_at;
-          if (completedAt === undefined || completedAt === null ||
-              String(completedAt).trim() === "") {
-            showToast("completed_at 缺失：官方可能修改了消息结构，请联系开发者检查", "error");
-            return;
-          }
-          params.completed_at = String(completedAt);
-        }
-        if (originalId) {
-          params.original_id = originalId;
-        }
 
         callApi("DELETE", "/session-tools/session/" + encodeURIComponent(sessionId) + "/message", params)
           .then(function (result) {
@@ -535,48 +439,31 @@
           return;
         }
 
-        var createdAt = ctx.data.created_at;
-        if (createdAt === undefined || createdAt === null) {
-          showToast("ctx.data.created_at 不存在", "error");
-          return;
-        }
-        // v2.5.4：流式中刷新页面，气泡可能既无 original_id 且 created_at=0
-        // （消息尚未持久化）——任何定位方式都无效，直接提示等待，不发后端请求
-        if (Number(createdAt) === 0) {
-          showToast("找不到消息：agent 正在流式输出，请等回复完成后刷新网页再试", "error");
-          return;
-        }
-
         var sessionId = getSessionId();
         if (!sessionId) {
           showToast("无法获取会话 ID", "error");
           return;
         }
         var userInfo = getUserSessionInfo();
-        var originalId = getOriginalId(ctx);
+        // 唯一路径：client id（发送时前端即写入 metadata / turn_id 前缀剥离，立即可用）
+        var regenClientId = getRegenClientId(ctx);
+        if (!regenClientId) {
+          showToast("找不到消息 ID，请等几秒后或刷新页面后重试", "error");
+          return;
+        }
 
-        if (!confirm("确认要重新生成这条消息对应的回复吗？")) return;
+        if (!confirmAction("确认要重新生成这条消息对应的回复吗？")) return;
 
-        var role = getBubbleRole(ctx);
+        // 带 client id 定位 + 原始 content（含附件）
+        var regenContent = getRegenContent(ctx);
         var params = {
           session_id: sessionId,
           user_id: userInfo.user_id,
           channel: userInfo.channel,
-          created_at: String(createdAt),
-          role: role,
+          regen_client_id: regenClientId,
         };
-        // v2.5.3：assistant 刷新前（无 original_id）走区间匹配，completed_at 必填
-        if (role === "assistant" && !originalId) {
-          var completedAt = ctx.data.completed_at;
-          if (completedAt === undefined || completedAt === null ||
-              String(completedAt).trim() === "") {
-            showToast("completed_at 缺失：官方可能修改了消息结构，请联系开发者检查", "error");
-            return;
-          }
-          params.completed_at = String(completedAt);
-        }
-        if (originalId) {
-          params.original_id = originalId;
+        if (regenContent) {
+          params.regen_content = JSON.stringify(regenContent);
         }
 
         callApi("POST", "/session-tools/session/" + encodeURIComponent(sessionId) + "/regen", params).then(function (result) {
@@ -587,8 +474,15 @@
             // 既绕开不稳定的聊天窗按钮定位，又能把完整 content（含附件）原样回灌。
             var content = result.rewound_content;
             if (!Array.isArray(content) || content.length === 0) {
-              content = [{ type: "text", text: result.rewound_message || "" }];
+              // 新会话后端可能取不到 content，用前端气泡自带的 content（v3.0 / P0）
+              if (regenContent) {
+                content = regenContent;
+              } else {
+                content = [{ type: "text", text: result.rewound_message || "" }];
+              }
             }
+            // 全抹除方案：后端已物理抹除目标及之后轮次并真回退模型 context，
+            // 这里普通重发原 user content，新回复追加为最新轮（无官方遮蔽契约）。
             var sendBody = {
               session_id: sessionId,
               // 用后端从 ChatSpec 解析并验证过的真实身份；不再依赖已废弃的
@@ -618,10 +512,10 @@
               body: JSON.stringify(sendBody),
             }).then(function (resp) {
               // HTTP 4xx/5xx 不会让 fetch reject——必须显式查状态，
-              // 否则 401/409/400 会静默失败（此时用户消息已被 regen 删除）。
+              // 全抹除下旧轮已被物理删除，发送失败需提示刷新重试。
               if (!resp.ok) {
                 showToast("重新生成失败：发送返回 " + resp.status +
-                  "（消息已回退，请手动重发或刷新）", "error");
+                  "（旧轮已抹除，请刷新后重试）", "error");
               }
             }).catch(function (e) {
               console.error("[" + PLUGIN_NAME + "] regen send failed:", e);
@@ -638,7 +532,7 @@
   }
 
   /**
-   * 创建检查按钮 — 用 created_at 匹配会话文件中的消息并展示完整 JSON
+   * 创建检查按钮 — 按 client id 定位消息并展示完整 JSON
    * @returns {Object} ChatActionSpec
    */
   function makeInspectButton() {
@@ -651,48 +545,24 @@
           return;
         }
 
-        var createdAt = ctx.data.created_at;
-        if (createdAt === undefined || createdAt === null) {
-          showToast("ctx.data.created_at 不存在", "error");
-          return;
-        }
-        // v2.5.4：流式中刷新页面，气泡可能既无 original_id 且 created_at=0
-        // （消息尚未持久化）——任何定位方式都无效，直接提示等待，不发后端请求
-        if (Number(createdAt) === 0) {
-          showToast("找不到消息：agent 正在流式输出，请等回复完成后刷新网页再试", "error");
-          return;
-        }
-
         var sessionId = getSessionId();
         if (!sessionId) {
           showToast("无法获取会话 ID", "error");
           return;
         }
         var userInfo = getUserSessionInfo();
-        var originalId = getOriginalId(ctx);
-
-        // 调后端 API
-        var role = getBubbleRole(ctx);
+        // 唯一路径：client id（发送时前端即写入 metadata / turn_id 前缀剥离，立即可用）
+        var clientId = getRegenClientId(ctx);
+        if (!clientId) {
+          showToast("找不到消息 ID，请等几秒后或刷新页面后重试", "error");
+          return;
+        }
         var params = {
           session_id: sessionId,
           user_id: userInfo.user_id,
           channel: userInfo.channel,
-          created_at: String(createdAt),
-          role: role,
+          client_message_id: clientId,
         };
-        // v2.5.3：assistant 刷新前（无 original_id）走区间匹配，completed_at 必填
-        if (role === "assistant" && !originalId) {
-          var completedAt = ctx.data.completed_at;
-          if (completedAt === undefined || completedAt === null ||
-              String(completedAt).trim() === "") {
-            showToast("completed_at 缺失：官方可能修改了消息结构，请联系开发者检查", "error");
-            return;
-          }
-          params.completed_at = String(completedAt);
-        }
-        if (originalId) {
-          params.original_id = originalId;
-        }
 
         callApi("GET", "/session-tools/session/" + encodeURIComponent(sessionId) + "/message", params).then(function (result) {
           if (result && result.success) {
@@ -870,7 +740,6 @@
       // 回灌其文本+完整附件后重新生成（与助手气泡走同一端点）。
       chat.requestActions.add(PLUGIN_NAME, makeRegenButton());
       chat.requestActions.add(PLUGIN_NAME, makeRewindButton());
-      chat.requestActions.add(PLUGIN_NAME, makeForkButton());
       if (DEBUG) {
         chat.requestActions.add(PLUGIN_NAME, makeDebugButton());
         chat.requestActions.add(PLUGIN_NAME, makeInspectButton());
@@ -879,7 +748,6 @@
       chat.actions.add(PLUGIN_NAME, makeDeleteButton());
       chat.actions.add(PLUGIN_NAME, makeRegenButton());
       chat.actions.add(PLUGIN_NAME, makeRewindButton());
-      chat.actions.add(PLUGIN_NAME, makeForkButton());
       if (DEBUG) {
         chat.actions.add(PLUGIN_NAME, makeDebugButton());
         chat.actions.add(PLUGIN_NAME, makeInspectButton());
@@ -899,7 +767,7 @@
   }
 
   // ====================================================================
-  // 以下是被 original_id / created_at 方案替代的旧版文本匹配代码
+  // 以下是被 client id 方案替代的旧版文本匹配代码
   // 全部注释保留，方便以后参考
   // ====================================================================
   /*
@@ -917,5 +785,95 @@
     // ... 构建包含文本、时间、邻居的 API 参数
   }
   */
+
+
+
+  // ====================================================================
+  // slash /regen 发信完成后自动刷新（气泡驱动，仿 process-tools / agent-tools）
+  // 后端 stage2 发信后推一条 [SessionTools刷新]\nchat_id=<UUID> sticky 气泡；
+  // 本探针 5s 对按会话 channel 做消费型 take（读走即删，天然幂等），识别到命中当前会话的气泡即整页 reload。
+  // 与 process-tools([进程通知]/qpt)、agent-tools([Agent会话通知]/qat) 标识全分开。
+  // ====================================================================
+  (function () {
+    "use strict";
+    var PREFIX = "[SessionTools刷新]\n"; // 专用头部：只认 regen 通知，其他通知静默忽略
+    var CHANNEL_PREFIX = "stq:"; // 按会话 channel（后端 stq:<chat_id>，各页面只 take 自己会话的）
+    var CHAT_ID_RE = /^chat_id=([0-9a-zA-Z_-]+)$/;
+    var PROBE_MS = 5000; // 5s 扫一次，减少请求量；通知超时 60s，5s 远小于它不会过期
+    var TAG = "[session-tools/auto-refresh]";
+    var reloadTriggered = false; // 显式单次闸：reload 是异步导航，防并发流程重复导航
+
+    if (window.__stAutoRefreshInstalled) return;
+    window.__stAutoRefreshInstalled = true;
+
+    function getHeader() {
+      var v = "";
+      try {
+        if (window.QwenPaw && window.QwenPaw.host && window.QwenPaw.host.getApiToken) {
+          v = window.QwenPaw.host.getApiToken();
+        }
+      } catch (_) {}
+      var h = {};
+      if (v) h["Authorization"] = "Bearer " + v;
+      return h;
+    }
+    function getApiUrl(path) {
+      try {
+        if (window.QwenPaw && window.QwenPaw.host && window.QwenPaw.host.getApiUrl) {
+          return window.QwenPaw.host.getApiUrl(path);
+        }
+      } catch (_) {}
+      return window.location.origin + "/api" + path;
+    }
+    function chatIdFromUrl() {
+      var m = (location.pathname || "").match(/^\/chat\/([0-9a-zA-Z_-]+)/);
+      return m ? m[1] : null;
+    }
+
+    // 消费型探针（作者最终定稿）：只对当前会话 channel stq:<chat_id> 做 take
+    // 消费（读走即从 store 移除），各页面只取自己会话的、互不抢。
+    // - 只认 [SessionTools刷新] 头部，其他插件通知在真实 sid 下、本探针不读；
+    // - 逐条判断尾行 chat_id 命中当前会话才 reload（take 已锁定该会话）；
+    // - 读走即消费 → 无需 sessionStorage 去重，天然幂等，无循环刷新。
+    async function probeOnce() {
+      if (document.hidden) return; // 页面在后台 → 暂停轮询消费（不发请求、不取通知）
+      var urlChat = chatIdFromUrl();
+      if (!urlChat) return; // 不在 /chat/<id> 页，不探针
+      try {
+        // take 当前会话 channel（读走即移除）
+        var channel = CHANNEL_PREFIX + encodeURIComponent(urlChat);
+        var resp = await fetch(getApiUrl("/console/push-messages?session_id=" + channel),
+                               { headers: getHeader() });
+        if (!resp.ok) return;
+        var data = await resp.json();
+        var msgs = data.messages || [];
+        for (var i = 0; i < msgs.length; i++) {
+          var m = msgs[i];
+          var text = m && m.text || "";
+          if (text.indexOf(PREFIX) !== 0) continue; // 非专用头部 → 静默忽略（已消费）
+          var lines = text.split("\n");
+          var match = CHAT_ID_RE.exec(lines[lines.length - 1] || "");
+          if (!match) continue; // tail 非 chat_id=xxx → 静默丢掉（已消费）
+          if (match[1] !== urlChat) continue; // 非当前会话 → 静默丢掉（已消费）
+          if (chatIdFromUrl() !== urlChat) return; // reload 前复核 URL 未切会话
+          if (reloadTriggered) return; // 单次闸：已有 reload 在途
+          reloadTriggered = true;
+          console.info(TAG, "regen 完成，刷新：", urlChat);
+          location.reload();
+          return;
+        }
+      } catch (e) {
+        // 探针静默：不影响宿主行为
+      }
+    }
+
+    setInterval(probeOnce, PROBE_MS);
+    probeOnce();
+    // 回到前台立刻补一次消费：后台期间堆积的通知不用等下一个 5s 周期；
+    // 超过 60s 的通知已被宿主 store 超时清除，此时补一次也取不到（合理）。
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) probeOnce();
+    });
+  })();
 
 })();

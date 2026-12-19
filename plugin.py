@@ -1,54 +1,51 @@
-"""会话增强工具插件 — 提供 /fork、/rewind、/regen、/noreply 命令 + HTTP API
+"""会话增强工具插件 — WebUI 按钮 + HTTP API（纯 QwenPaw 2.3.1 SDK 1.2.0）
 
-QwenPaw 2.x 版本。
+v2.12.0 起定位键统一为 client_message_id（= turn_id 剥 client: 前缀的裸 uuid，
+user 消息发送时前端即写入）：original_id 全面废弃（服务端回填、新消息到达时尚未就绪），
+legacy JSON 路径整体砍掉（老会话已全量迁移到 transcript）。
 
 架构说明：
-- 所有命令（/rewind, /fork, /regen）用 register_slash_command() 注册
-- /regen 修改 ctx.input_msgs 后返回 None 让 agent 继续
-- HTTP API 优先使用 original_id（UUID）精确匹配，不可用时回退到 created_at 按角色定位
-  （assistant 区间匹配 / 其他渐进窗口，v2.5.3）：
-  user 端维持渐进窗口；assistant 端用 created_at ~ completed_at 自适应区间
-  （首段保存时刻必然落在 [发送, 完成] 区间内，随生成时长自适应）；
-  completed_at 缺失或为空直接报错提示开发者（正常情况下前端按钮上下文
-  始终携带该字段）
-- 通过 SafeJSONSession API 读写会话文件
+- 命令用 SDK CommandSpec + CommandResult 注册（slash 为辅助入口，提示用气泡按钮）
+- 核心功能（regen/rewind/delete/inspect）全在 HTTP 端点，走 context._api 注册
+- 所有端点只认 client_message_id；内核 find_turn_for_message(client_message_id=裸uuid)
+  精确定位 turn，助手 msg id / turn_id 均归一化到该键
+- 抹除内核 erase_and_rewind：单事务内删 event → rebuild → 真截断模型 context
+  （无遮蔽/官方契约回退路径）
 
-v2.5.0 增强（自 qwenpaw-session-tools-pro 反向吸收 + 自研）：
-- expect_count 乐观并发校验：写入前重读磁盘，消息数变化即中止（SessionChangedError → 409），
-  杜绝"agent 追加消息被静默覆盖导致上下文丢失"
-- 主动停止流式输出（方案 B）：WebUI 按钮触发的破坏性 HTTP 操作入口处，
-  先经 task_tracker.request_stop 停止目标会话运行中的生成（幂等，未运行返回 False；
-  带超时防长任务阻塞），从时序上保证操作期间会话不再变化；
+保留的稳定性设计：
+- 主动停止流式输出（方案 B）：破坏性 HTTP 操作入口先经 task_tracker.request_stop
+  停止目标会话运行中的生成（幂等、带超时），从时序上保证操作期间会话不再变化；
   slash 命令不做 stop（执行时正处于 agent run 内，自杀风险）
-- 点气泡删除 = 删整轮（user + assistant + system 工具链），不再只删相邻一对
-- created_at 定位渐进窗口 ±1s/±2s/±3s + role 筛选（每层先筛角色再判定）
-- fork 的 HTTP 路径统一走 ChatManager.create_chat（移除手写 chats.json 分支）
-- 前端破坏性操作刷新前 purgeMessageCache（清宿主 React 消息 store 与 pending_user_msg 残留）
+- 点气泡删除 = 删整轮（user + assistant + system 工具链）
+- fork 用宿主原生 Turn fork（插件不提供）
+- 前端破坏性操作刷新前 purgeMessageCache（清 pending_user_msg 残留）
 """
 
 import asyncio
 import logging
+import uuid as _uuid
+from contextlib import aclosing
 from pathlib import Path
-from typing import Any
 
-from agentscope.message import Msg, TextBlock
 from fastapi import APIRouter, HTTPException, Query, Request
-from qwenpaw.plugins.api import PluginApi
 
 from .session_ops import (
-    SessionChangedError,
-    SessionOperator,
-    find_turn_end,
-    find_turn_user,
-    get_user_content,
+    erase_and_rewind,
+    get_message_from_transcript,
+    list_context_user_rounds,
     resolve_identity,
-    sanitize_filename,
+    session_idle,
+    strip_slash_command_prefix,
 )
 
 logger = logging.getLogger(__name__)
 
-# 按 workspace_dir 缓存 SessionOperator
-_operators: dict = {}
+# slash regen 后端两段式的 stage2 后台任务保活集合（防被 GC 取消）。
+# task 完成后自动从集合移除。
+_REGEN_STAGE2_TASKS: set = set()
+
+# 已废弃 legacy JSON 路径（v2.12.0）：老会话已全量迁移到 transcript，
+# 定位键统一为 client_message_id（= turn_id 剥 client: 前缀，发送时即写入）。
 
 # HTTP 路由器
 router = APIRouter()
@@ -135,322 +132,42 @@ async def _resolve_identity(request: Request, session_id: str, user_id: str,
 
 
 
-def _ensure_operator(workspace_dir: Path) -> SessionOperator:
-    """获取或创建对应工作区的 SessionOperator。"""
-    key = str(workspace_dir.resolve())
-    if key not in _operators:
-        _operators[key] = SessionOperator(workspace_dir)
-    return _operators[key]
-
-
-def _get_user_text(msg: object) -> str:
-    """从消息对象中提取用户文本内容，兼容新旧两种格式。"""
-    if isinstance(msg, list) and len(msg) > 0:
-        content = msg[0].get("content", "")
-    elif isinstance(msg, dict):
-        content = msg.get("content", "")
-    else:
-        return ""
-
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                return block.get("text", "")
-    return ""
-
-
-async def _locate_message(
-    op: SessionOperator,
-    session_id: str, user_id: str, channel: str,
-    original_id: str = "", created_at: str = "",
-    role: str = "", completed_at: str = "",
-) -> tuple[int, Any]:
-    """定位消息：优先 original_id 精确匹配，回退 created_at 按角色定位
-    （assistant 区间匹配 / 其他渐进窗口，v2.5.3）。
-
-    Args:
-        op: SessionOperator 实例
-        session_id: 会话 ID
-        user_id: 用户 ID
-        channel: 通道名称
-        original_id: 消息 UUID（对应 session 文件 msg.id），可选
-        created_at: 时间戳，可选
-        role: 角色过滤（"user"/"assistant"），仅作用于 created_at 匹配，可选
-        completed_at: assistant 区间匹配终点（role="assistant" 时必填），
-            仅作用于 created_at 匹配，可选
-
-    Returns:
-        tuple[int, Any]: (文件索引, 消息对象)
-
-    Raises:
-        HTTPException: 400 参数全空，404 未找到，
-                       409 created_at 匹配到多条同角色候选
-    """
-    if not original_id and not created_at:
-        raise HTTPException(
-            status_code=400,
-            detail="至少提供 original_id 或 created_at 参数",
-        )
-
-    if original_id:
-        file_idx, target_msg = await op.find_message_by_id(
-            session_id, user_id, channel,
-            msg_id=original_id,
-        )
-    else:
-        file_idx, target_msg = await op.find_message_by_created_at(
-            session_id, user_id, channel,
-            created_at=created_at, role=role, completed_at=completed_at,
-        )
-
-    if file_idx < 0:
-        detail = "定位消息失败，基于 "
-        if original_id:
-            detail += "original_id 寻找匹配消息"
-        else:
-            detail += "created_at 寻找匹配消息"
-        detail += "，未找到匹配的消息，请尝试刷新网页"
-        raise HTTPException(status_code=404, detail=detail)
-
-    return file_idx, target_msg
-
-
-# ── Slash 命令处理器 ────────────────────────────────────────
-
-
-async def _handle_noreply_slash(ctx, args: str) -> Msg | None:
-    """处理 /noreply 消息 — 发送消息但不触发 AI 回复。"""
-    workspace_dir = ctx.workspace_dir
-    if workspace_dir is None:
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text="❌ 无法获取工作区路径")])
-
-    text = args.strip()
-    if not text:
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text="❌ 请输入消息内容，格式：/noreply 消息内容")])
-
-    op = _ensure_operator(workspace_dir)
-    request = getattr(ctx, "request", None)
-    user_id = getattr(request, "user_id", "") or ctx.session_id
-    channel = getattr(request, "channel", "") or "console"
-
-    try:
-        # 读取当前消息列表
-        messages = await op.get_messages(ctx.session_id, user_id, channel)
-
-        # 构建一条用户消息，格式与现有消息一致
-        from datetime import datetime
-        import uuid
-        new_msg = {
-            "id": uuid.uuid4().hex,
-            "role": "user",
-            "name": "user",
-            "content": [{"type": "text", "text": text}],
-            "created_at": datetime.now().isoformat(),
-            "metadata": {},
-        }
-
-        # 根据现有格式决定新消息的格式
-        if messages and isinstance(messages[0], list):
-            messages.append([new_msg, {}])
-        else:
-            messages.append(new_msg)
-
-        await op._update_content(ctx.session_id, user_id, channel, messages)
-
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text",
-                                      text=f"✅ 已记录消息（不回复）")])
-    except Exception as e:
-        logger.exception("/noreply 失败")
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text=f"❌ 失败: {e}")])
-
-
-async def _handle_rewind_slash(ctx, args: str) -> Msg | None:
-    """处理 /rewind [N] — 回退 N 轮对话。"""
-    workspace_dir = ctx.workspace_dir
-    if workspace_dir is None:
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text="❌ 无法获取工作区路径")])
-
-    op = _ensure_operator(workspace_dir)
-    request = getattr(ctx, "request", None)
-    user_id = getattr(request, "user_id", "") or ctx.session_id
-    channel = getattr(request, "channel", "") or "console"
-
-    n = 1
-    if args.strip():
-        try:
-            n = int(args.strip())
-        except ValueError:
-            return Msg(name="system", role="assistant",
-                       content=[TextBlock(type="text", text=f"❌ 参数错误: '{args}' 不是有效的数字")])
-
-    try:
-        deleted = await op.rollback(ctx.session_id, user_id, channel, n)
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text=f"⏪ 已回退 {n} 轮（删除了 {deleted} 条消息）")])
-    except Exception as e:
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text=f"❌ {e}")])
-
-
-async def _handle_fork_slash(ctx, args: str) -> Msg | None:
-    """处理 /fork [N] — 分叉新会话。"""
-    workspace_dir = ctx.workspace_dir
-    if workspace_dir is None:
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text="❌ 无法获取工作区路径")])
-
-    op = _ensure_operator(workspace_dir)
-    request = getattr(ctx, "request", None)
-    user_id = getattr(request, "user_id", "") or ctx.session_id
-    channel = getattr(request, "channel", "") or "console"
-
-    n = 0
-    if args.strip():
-        try:
-            n = int(args.strip())
-        except ValueError:
-            return Msg(name="system", role="assistant",
-                       content=[TextBlock(type="text", text=f"❌ 参数错误: '{args}' 不是有效的数字")])
-
-    try:
-        new_id = await op.fork(ctx.session_id, user_id, channel, n)
-
-        # 获取源会话名称
-        src_name = "Chat"
-        workspace = getattr(ctx, "workspace", None)
-        if workspace:
-            cm = workspace.chat_manager
-            if cm:
-                try:
-                    from datetime import datetime, timezone
-                    from qwenpaw.app.chats.models import ChatSpec
-                    try:
-                        src_spec = await cm.get_or_create_chat(
-                            ctx.session_id, user_id, channel,
-                        )
-                        src_name = src_spec.name or "Chat"
-                    except Exception:
-                        pass
-                    await cm.create_chat(ChatSpec(
-                        name=f"Fork: {src_name}",
-                        session_id=new_id, user_id=user_id, channel=channel,
-                        created_at=datetime.now(timezone.utc),
-                        meta={"forked_from": ctx.session_id, "n_rounds": n},
-                    ))
-                except Exception as e:
-                    logger.warning("chat_manager 注册失败: %s", e)
-
-        # 构建会话名和路径
-        session_name = f"Fork: {src_name}"
-        session_path = str(workspace_dir / "sessions" / channel / sanitize_filename(f"{user_id}_{new_id}.json"))
-
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text=f"✅ 已分叉新会话"),
-                            TextBlock(type="text", text=f"📛 名称: {session_name}"),
-                            TextBlock(type="text", text=f"📂 路径: {session_path}")])
-    except Exception as e:
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text=f"❌ {e}")])
-
-
-async def _handle_regen_slash(ctx, args: str) -> Msg | None:
-    """处理 /regen — 重新生成上一条回复。
-
-    删除最后一轮对话，然后修改 ctx.input_msgs[-1] 替换 /regen 为原文本，
-    返回 None 让 agent 继续处理。
-    """
-    workspace_dir = ctx.workspace_dir
-    if workspace_dir is None:
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text="❌ 无法获取工作区路径")])
-
-    op = _ensure_operator(workspace_dir)
-    request = getattr(ctx, "request", None)
-    user_id = getattr(request, "user_id", "") or ctx.session_id
-    channel = getattr(request, "channel", "") or "console"
-
-    try:
-        original_text = await op.trim_last_round(ctx.session_id, user_id, channel)
-    except ValueError as e:
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text=f"❌ {e}")])
-    except Exception as e:
-        logger.exception("/regen 失败")
-        return Msg(name="system", role="assistant",
-                   content=[TextBlock(type="text", text=f"❌ 重新生成失败: {e}")])
-
-    # 修改 ctx.input_msgs[-1]，把 /regen 替换为原用户消息
-    if ctx.input_msgs:
-        last_msg = ctx.input_msgs[-1]
-        if hasattr(last_msg, "content"):
-            content = last_msg.content
-            if isinstance(content, list):
-                found = False
-                for block in content:
-                    if hasattr(block, "type") and block.type == "text":
-                        block.text = original_text
-                        found = True
-                        break
-                if not found:
-                    content.append(TextBlock(type="text", text=original_text))
-            else:
-                last_msg.content = [TextBlock(type="text", text=original_text)]
-
-    return None  # 让 agent 继续处理
-
-
 # ── HTTP API ─────────────────────────────────────────────
 
 @router.post("/session/{session_id}/rewind")
 async def http_rewind(request: Request, session_id: str,
                        user_id: str = Query(...), channel: str = Query(...),
-                       original_id: str = Query(default=""),
-                       created_at: str = Query(default=""),
-                       role: str = Query(default=""),
-                       completed_at: str = Query(default="")):
-    """回退：按 original_id 或 created_at 定位消息后删除其及之后所有消息。
+                       client_message_id: str = Query(default="")):
+    """回退：物理抹除目标及之后所有轮次，返回被回退的用户文本供前端回填。
 
-    优先使用 original_id 精确匹配，不可用时回退到 created_at 按角色定位（assistant 区间匹配 / 其他渐进窗口，v2.5.3）。
-    入口先停止该会话运行中的流式输出（方案 B），写回前做 expect_count 并发校验。
+    唯一路径：transcript 全抹除内核 erase_and_rewind（物理删 event + rebuild
+    + 真回退模型 context）。定位键只认 client_message_id（= turn_id 剥前缀，
+    user 消息发送时即写入；老会话已全量迁移，无 legacy 分支）。
     """
     try:
-        # 前端 window.current* 已废弃恒兜底；从宿主 ChatSpec 解析真实身份
+        if not client_message_id:
+            raise HTTPException(
+                status_code=400,
+                detail="缺少 client_message_id（消息属性可能尚未就绪，请等几秒后或刷新页面后重试）",
+            )
         user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
-
-        # 方案 B：破坏性操作前先停止目标会话的流式输出（幂等）
         await _stop_session_stream(request, session_id, channel)
 
-        ws_dir = await _get_workspace_dir(request)
-        op = _ensure_operator(ws_dir)
-
-        file_idx, target_msg = await _locate_message(
-            op, session_id, user_id, channel,
-            original_id=original_id, created_at=created_at, role=role,
-            completed_at=completed_at,
+        ws = await _get_workspace(request)
+        catalog = getattr(ws, "transcript_store", None)
+        result = await erase_and_rewind(
+            catalog, session_id, user_id, channel,
+            client_message_id=client_message_id, include_after=True,
         )
-
-        rewound_message = _get_user_text(target_msg)
-        messages = await op.get_messages(session_id, user_id, channel)
-        new_messages = messages[:file_idx]
-        deleted = len(messages) - len(new_messages)
-        await op._update_content(session_id, user_id, channel, new_messages,
-                                 expect_count=len(messages))
-
-        return {"success": True, "deleted": deleted, "remaining": len(new_messages),
-                "rewound_message": rewound_message}
-    except SessionChangedError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+        if not result.get("success"):
+            raise HTTPException(status_code=409, detail=result.get("error") or "回退失败")
+        return {
+            "success": True, "deleted": len(result["erased_turns"]),
+            "remaining": 0, "rewound_message": result["rewound_text"],
+            "erased_turns": result["erased_turns"],
+        }
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="定位消息失败，会话文件未找到")
     except HTTPException:
         raise
     except Exception as e:
@@ -461,18 +178,20 @@ async def http_rewind(request: Request, session_id: str,
 @router.post("/session/{session_id}/regen")
 async def http_regen(request: Request, session_id: str,
                       user_id: str = Query(...), channel: str = Query(...),
-                      original_id: str = Query(default=""),
-                      created_at: str = Query(default=""),
-                      role: str = Query(default=""),
-                      completed_at: str = Query(default="")):
-    """重新生成：按 original_id 或 created_at 定位到助手消息，找到对应的用户消息，
-    回退到用户消息位置（删除该用户消息及之后所有），返回用户消息文本。
+                      regen_client_id: str = Query(default=""),
+                      regen_content: str = Query(default="")):
+    """重新生成：物理抹除目标及之后轮次并真回退模型 context（全抹除方案）。
 
-    优先使用 original_id 精确匹配，不可用时回退到 created_at 按角色定位（assistant 区间匹配 / 其他渐进窗口，v2.5.3）。
-    入口先停止该会话运行中的流式输出（方案 B），写回前做 expect_count 并发校验。
-    前端将返回的文本填入输入框并发送，触发 agent 重新生成回复。
+    唯一路径：transcript 全抹除内核 erase_and_rewind（物理删 event → rebuild →
+    最后 replace_runtime_state 截断 context）。定位键只认 regen_client_id
+    （= turn_id 剥前缀，发送时即写入）。返回 rewound_content 供前端普通重发。
     """
     try:
+        if not regen_client_id:
+            raise HTTPException(
+                status_code=400,
+                detail="缺少 regen_client_id（消息属性可能尚未就绪，请等几秒后或刷新页面后重试）",
+            )
         # 前端 window.currentUserId/currentChannel 已废弃恒兜底 default/console；
         # 从宿主 ChatSpec 解析真实身份，避免多用户部署下定位与发送打到不同 chat。
         user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
@@ -480,53 +199,42 @@ async def http_regen(request: Request, session_id: str,
         # 方案 B：破坏性操作前先停止目标会话的流式输出（幂等）
         await _stop_session_stream(request, session_id, channel)
 
-        ws_dir = await _get_workspace_dir(request)
-        op = _ensure_operator(ws_dir)
-
-        # 1. 定位到助手消息
-        file_idx, target_msg = await _locate_message(
-            op, session_id, user_id, channel,
-            original_id=original_id, created_at=created_at, role=role,
-            completed_at=completed_at,
+        ws = await _get_workspace(request)
+        catalog = getattr(ws, "transcript_store", None)
+        result = await erase_and_rewind(
+            catalog, session_id, user_id, channel,
+            client_message_id=regen_client_id, include_after=True,
         )
-
-        messages = await op.get_messages(session_id, user_id, channel)
-
-        # 2. 从助手消息往前找，找到对应的用户消息
-        user_idx = -1
-        user_text = ""
-        for i in range(file_idx, -1, -1):
-            msg = messages[i]
-            d = msg[0] if isinstance(msg, list) else msg
-            role_ = d.get("role", "")
-            if role_ == "user":
-                user_idx = i
-                user_text = _get_user_text(d)
-                break
-
-        if user_idx < 0:
-            raise HTTPException(status_code=404, detail="重新生成失败，未找到对应的用户消息")
-
-        # 3. rewind 到用户消息位置（删除该用户消息及之后所有）
-        new_messages = messages[:user_idx]
-        deleted = len(messages) - len(new_messages)
-        await op._update_content(session_id, user_id, channel, new_messages,
-                                 expect_count=len(messages))
-
-        # 回传完整 content（含 image/file 附件块），供前端原样回灌
-        # POST /api/console/chat；_get_user_text 只取文本会丢附件。
-        return {"success": True, "deleted": deleted, "remaining": len(new_messages),
-                "rewound_message": user_text,
-                "rewound_content": get_user_content(messages[user_idx]),
-                # 回传宿主验证过的真实身份，前端据此发 /console/chat，
-                # 不再依赖已废弃的 window.currentUserId/currentChannel。
-                "user_id": user_id, "channel": channel}
-    except SessionChangedError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+        if not result.get("success"):
+            raise HTTPException(
+                status_code=409,
+                detail=result.get("error") or "重新生成失败：抹除回退出错",
+            )
+        content = result["rewound_content"]
+        # 前端 bubble 自带的 regen_content 优先（用户气泡含完整附件，更可靠）
+        if regen_content:
+            import json as _json
+            try:
+                parsed = _json.loads(regen_content)
+                if isinstance(parsed, list) and parsed:
+                    content = parsed
+            except Exception:
+                logger.debug("regen_content 解析失败，用 transcript 原文", exc_info=True)
+        if not content:
+            content = [{"type": "text", "text": result["rewound_text"]}]
+        logger.info(
+            "regen 全抹除：抹除 %d 个 turn，context 已真回退",
+            len(result["erased_turns"]),
+        )
+        return {
+            "success": True, "deleted": len(result["erased_turns"]),
+            "rewound_message": result["rewound_text"],
+            "rewound_content": content,
+            "erased_turns": result["erased_turns"],
+            "user_id": user_id, "channel": channel,
+        }
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="定位消息失败，会话文件未找到")
     except HTTPException:
         raise
     except Exception as e:
@@ -534,136 +242,37 @@ async def http_regen(request: Request, session_id: str,
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/session/{session_id}/fork")
-async def http_fork(request: Request, session_id: str,
-                     user_id: str = Query(...), channel: str = Query(...),
-                     original_id: str = Query(default=""),
-                     created_at: str = Query(default=""),
-                     role: str = Query(default=""),
-                     completed_at: str = Query(default="")):
-    """分叉：按 original_id 或 created_at 定位消息后分叉新会话。
-
-    优先使用 original_id 精确匹配，不可用时回退到 created_at 按角色定位（assistant 区间匹配 / 其他渐进窗口，v2.5.3）。
-    新会话统一经 ChatManager.create_chat 注册（v2.5.0，移除手写 chats.json 分支，
-    避免与运行中的 ChatManager 状态互相覆盖）。
-    入口先停止源会话运行中的流式输出（v2.5.1，方案 B）：fork 的语义是
-    「从该消息定格分叉」，agent 继续跑会让分叉快照内容不确定，且刷新后
-    SSE 断开而后台 run 仍在跑，状态混乱——fork 与破坏性操作同样需要先停。
-    """
-    try:
-        # 前端 window.current* 已废弃恒兜底；从宿主 ChatSpec 解析真实身份
-        user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
-
-        # 方案 B：先停止源会话的流式输出（幂等），保证分叉快照确定
-        await _stop_session_stream(request, session_id, channel)
-
-        ws = await _get_workspace(request)
-        ws_dir = Path(ws.workspace_dir).expanduser().resolve()
-        op = _ensure_operator(ws_dir)
-
-        file_idx, target_msg = await _locate_message(
-            op, session_id, user_id, channel,
-            original_id=original_id, created_at=created_at, role=role,
-            completed_at=completed_at,
-        )
-
-        messages = await op.get_messages(session_id, user_id, channel)
-        truncated = messages[:file_idx + 1]
-
-        new_id = await op.fork(session_id, user_id, channel, 0, messages=truncated)
-
-        # 注册到会话列表 — 统一走 ChatManager（v2.5.0）
-        src_name = ""
-        session_name = f"Fork: {session_id}"
-        cm = getattr(ws, "chat_manager", None)
-        if cm is not None:
-            try:
-                for c in await cm.list_chats(user_id=user_id, channel=channel):
-                    if c.session_id == session_id:
-                        src_name = c.name or ""
-                        break
-            except Exception:
-                logger.warning("fork: 查询源会话名称失败", exc_info=True)
-            try:
-                from qwenpaw.app.chats.models import ChatSpec
-                await cm.create_chat(ChatSpec(
-                    name=f"Fork: {src_name or session_id}",
-                    session_id=new_id, user_id=user_id, channel=channel,
-                    meta={"forked_from": session_id},
-                ))
-            except Exception as e:
-                logger.warning("chat_manager 注册失败（非致命）: %s", e)
-        else:
-            logger.warning("fork: workspace 无 chat_manager，新会话未注册到列表")
-
-        session_name = f"Fork: {src_name or session_id}"
-        session_path = str(ws_dir / "sessions" / channel / sanitize_filename(f"{user_id}_{new_id}.json"))
-
-        return {"success": True, "new_session_id": new_id, "messages": len(truncated),
-                "session_name": session_name, "session_path": session_path}
-    except ValueError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="定位消息失败，会话文件未找到")
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("分叉失败")
-        raise HTTPException(status_code=500, detail=str(e))
-
 
 @router.delete("/session/{session_id}/message")
 async def http_delete_message(request: Request, session_id: str,
                                user_id: str = Query(...), channel: str = Query(...),
-                               original_id: str = Query(default=""),
-                               created_at: str = Query(default=""),
-                               role: str = Query(default=""),
-                               completed_at: str = Query(default="")):
-    """删除消息：轮次感知地删除整个回合（v2.5.0）。
+                               client_message_id: str = Query(default="")):
+    """删除消息：物理抹除目标单轮（user+assistant+tools）。
 
-    一轮 = 本轮 user 消息 + 其后全部 assistant/system（含工具调用链），
-    直到下一条 user 消息为止。替代原版只删"相邻一对"的逻辑。
-    入口先停止该会话运行中的流式输出（方案 B），写回前做 expect_count 并发校验。
+    唯一路径：transcript 全抹除内核 erase_and_rewind（include_after=False）——
+    只删目标 turn，从模型 context 挖掉该轮并保留前后轮。定位键只认 client_message_id。
     """
     try:
-        # 前端 window.current* 已废弃恒兜底；从宿主 ChatSpec 解析真实身份
+        if not client_message_id:
+            raise HTTPException(
+                status_code=400,
+                detail="缺少 client_message_id（消息属性可能尚未就绪，请等几秒后或刷新页面后重试）",
+            )
         user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
-
-        # 方案 B：破坏性操作前先停止目标会话的流式输出（幂等）
         await _stop_session_stream(request, session_id, channel)
 
-        ws_dir = await _get_workspace_dir(request)
-        op = _ensure_operator(ws_dir)
-
-        file_idx, target_msg = await _locate_message(
-            op, session_id, user_id, channel,
-            original_id=original_id, created_at=created_at, role=role,
-            completed_at=completed_at,
+        ws = await _get_workspace(request)
+        catalog = getattr(ws, "transcript_store", None)
+        result = await erase_and_rewind(
+            catalog, session_id, user_id, channel,
+            client_message_id=client_message_id, include_after=False,
         )
-
-        messages = await op.get_messages(session_id, user_id, channel)
-
-        # 删整轮：从被点消息往前找本轮 user 起点，往后扫到下一条 user 为止
-        start_idx = find_turn_user(messages, file_idx)
-        if start_idx < 0:
-            # 定位消息之前没有 user 消息（异常历史），退化为只删该消息自身
-            start_idx = file_idx
-            end_idx = file_idx + 1
-        else:
-            end_idx = find_turn_end(messages, start_idx)
-
-        new_messages = messages[:start_idx] + messages[end_idx:]
-        deleted = end_idx - start_idx
-
-        await op._update_content(session_id, user_id, channel, new_messages,
-                                 expect_count=len(messages))
-        return {"success": True, "deleted": deleted, "remaining": len(new_messages)}
-    except SessionChangedError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+        if not result.get("success"):
+            raise HTTPException(status_code=409, detail=result.get("error") or "删除失败")
+        return {"success": True, "deleted": len(result["erased_turns"]),
+                "remaining": 0, "erased_turns": result["erased_turns"]}
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="定位消息失败，会话文件未找到")
     except HTTPException:
         raise
     except Exception as e:
@@ -673,59 +282,30 @@ async def http_delete_message(request: Request, session_id: str,
 
 @router.get("/session/{session_id}/message")
 async def http_get_message(request: Request, session_id: str,
-                            user_id: str = Query(...), channel: str = Query(...),
-                            original_id: str = Query(default=""),
-                            created_at: str = Query(default=""),
-                            role: str = Query(default=""),
-                            completed_at: str = Query(default="")):
-    """获取消息详情：按 original_id 或 created_at 查找消息，返回完整 JSON。
+                           user_id: str = Query(...), channel: str = Query(...),
+                           client_message_id: str = Query(default="")):
+    """获取消息详情：按 client_message_id 从 transcript 精确查找，返回完整 JSON。
 
-    至少提供 original_id 或 created_at 中的一个参数。
-    优先使用 original_id，回退到 created_at 按角色定位（assistant 区间匹配 / 其他渐进窗口，v2.5.3）。
+    定位键只认 client_message_id（= turn_id 剥前缀，发送时即写入；老会话已全量迁移）。
     """
-    if not original_id and not created_at:
+    if not client_message_id:
         raise HTTPException(
             status_code=400,
-            detail="至少提供 original_id 或 created_at 参数",
+            detail="缺少 client_message_id（消息属性可能尚未就绪，请等几秒后或刷新页面后重试）",
         )
-
     try:
-        # 前端 window.current* 已废弃恒兜底；从宿主 ChatSpec 解析真实身份
         user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
-
-        ws_dir = await _get_workspace_dir(request)
-        op = _ensure_operator(ws_dir)
-
-        if original_id:
-            file_idx, target_msg = await op.find_message_by_id(
-                session_id, user_id, channel,
-                msg_id=original_id,
-            )
-        else:
-            file_idx, target_msg = await op.find_message_by_created_at(
-                session_id, user_id, channel,
-                created_at=created_at, role=role,
-                completed_at=completed_at,
-            )
-
-        if file_idx < 0 or target_msg is None:
-            detail = f"未找到消息: original_id={original_id}, created_at={created_at}"
-            raise HTTPException(status_code=404, detail=detail)
-
-        # 提取 msg dict（兼容旧格式 [msg_dict, extra] 对）
-        if isinstance(target_msg, list) and len(target_msg) > 0:
-            msg_dict = target_msg[0]
-        elif isinstance(target_msg, dict):
-            msg_dict = target_msg
-        else:
-            msg_dict = target_msg
-
-        return {"success": True, "index": file_idx, "message": msg_dict}
+        ws = await _get_workspace(request)
+        catalog = getattr(ws, "transcript_store", None)
+        idx, msg_dict = get_message_from_transcript(
+            catalog, session_id, user_id, channel,
+            client_message_id=client_message_id,
+        )
+        if msg_dict is None:
+            raise HTTPException(status_code=404, detail="按 client_message_id 未找到消息，请等几秒后或刷新页面后重试")
+        return {"success": True, "index": idx, "message": msg_dict}
     except ValueError as e:
-        # assistant 区间定位的 ValueError（缺 completed_at / 不可解析 / 区间歧义）→ 409
         raise HTTPException(status_code=409, detail=str(e))
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="定位消息失败，会话文件未找到")
     except HTTPException:
         raise
     except Exception as e:
@@ -735,29 +315,39 @@ async def http_get_message(request: Request, session_id: str,
 
 @router.get("/session/{session_id}/info")
 async def http_session_info(request: Request, session_id: str, user_id: str = Query(default="default"),
-                             channel: str = Query(default="console")):
-    """获取会话信息。"""
+                            channel: str = Query(default="console")):
+    """获取会话信息（从 transcript 统计，无 legacy 路径）。"""
     try:
-        # 前端 window.current* 已废弃恒兜底；从宿主 ChatSpec 解析真实身份
         user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
-
-        ws_dir = await _get_workspace_dir(request)
-        op = _ensure_operator(ws_dir)
-        messages = await op.get_messages(session_id, user_id, channel)
+        ws = await _get_workspace(request)
+        catalog = getattr(ws, "transcript_store", None)
 
         role_count = {}
-        for m in messages:
-            role = ""
-            if isinstance(m, list) and len(m) > 0:
-                role = m[0].get("role", "")
-            elif isinstance(m, dict):
-                role = m.get("role", "")
-            if role:
-                role_count[role] = role_count.get(role, 0) + 1
+        total = 0
+        before = None
+        if catalog is not None:
+            for _ in range(100):  # 最多 100 页
+                page = catalog.get_page(
+                    session_id=session_id, user_id=user_id, channel=channel,
+                    before=before, limit=100,
+                )
+                if page is None:
+                    break
+                msgs = list(getattr(page, "messages", []) or [])
+                if not msgs:
+                    break
+                for m in msgs:
+                    role = getattr(m, "role", "")
+                    if role:
+                        role_count[role] = role_count.get(role, 0) + 1
+                total += len(msgs)
+                if not getattr(page, "has_more", False):
+                    break
+                before = getattr(page, "next_before", None)
+                if before is None:
+                    break
 
-        return {"session_id": session_id, "total_messages": len(messages), "role_counts": role_count}
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="定位消息失败，会话文件未找到")
+        return {"session_id": session_id, "total_messages": total, "role_counts": role_count}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -765,33 +355,360 @@ async def http_session_info(request: Request, session_id: str, user_id: str = Qu
 # ── 插件入口 ──────────────────────────────────────────────
 
 
+async def _sdk_ctx_info(ctx):
+    """从 SDK CommandContext 取 (workspace_dir, uid, channel, sid, catalog)。
+
+    不依赖 HTTP Request——用 identity 拿真实身份（支持 wechat/wecom 等非 console 通道），
+    workspace_ops 拿 workspace 目录，自建 TranscriptCatalog 复用 P2 helper。
+    """
+    from qwenpaw.app.chats.transcript_catalog import TranscriptCatalog
+
+    identity = getattr(ctx, "identity", None)
+    uid = (getattr(identity, "user_id", "") or "default") if identity else "default"
+    channel = (getattr(identity, "channel", "") or "console") if identity else "console"
+    sid = (getattr(identity, "session_id", "") or "") if identity else ""
+    wd = Path(await ctx.workspace_ops._directory_async())
+    catalog = TranscriptCatalog(wd) if wd.exists() else None
+    return wd, uid, channel, sid, catalog
+
+
+def _sdk_reply(text: str):
+    """构造 SDK 的 reply CommandResult。"""
+    from qwenpaw.plugins.commands import CommandResult
+    from qwenpaw.plugins.messages import Message, ContentBlock
+
+    return CommandResult(
+        action="reply",
+        message=Message(role="assistant", content=(ContentBlock(type="text", text=text),)),
+    )
+
+
+
+def _make_sdk_rewind():
+    async def handler(ctx, args: str):
+        try:
+            wd, uid, channel, sid, catalog = await _sdk_ctx_info(ctx)
+            raw = strip_slash_command_prefix(args, "rewind")
+            n = 1
+            if raw:
+                try:
+                    n = max(1, int(raw))
+                except ValueError:
+                    return _sdk_reply(f"❌ 参数错误：'{raw}' 不是数字")
+            # 从当前模型 context 里带 cid 的 user 消息倒数第 n 条 → 抹除它及之后。
+            # 必须从 context 选目标（不是 transcript 全历史）：抹除内核按 cid 在
+            # context 里找截断点，压缩后 transcript 旧消息的 cid 已不在 context 中。
+            rounds = list_context_user_rounds(catalog, sid, uid, channel)
+            if not rounds:
+                return _sdk_reply(
+                    "❌ 当前 context 里没有可回退的 user 消息（可能都已被压缩）"
+                )
+            if n > len(rounds):
+                recent = list(reversed(rounds))[:8]
+                lines = [
+                    f"    /rewind {i + 1} → {r['text'][:50] or '(无文本)'}"
+                    for i, r in enumerate(recent)
+                ]
+                return _sdk_reply(
+                    f"❌ 无法回退 {n} 轮：当前 context 里只有 {len(rounds)} 条可回退的 user 消息"
+                    f"（更早的轮次已被上下文压缩，无法精确回退）。\n"
+                    f"  可回退轮次（最近优先）：\n" + "\n".join(lines)
+                )
+            target_cid = rounds[len(rounds) - n]["client_message_id"]
+            result = await erase_and_rewind(
+                catalog, sid, uid, channel,
+                client_message_id=target_cid, include_after=True,
+            )
+            if not result.get("success"):
+                return _sdk_reply(f"❌ 回退失败：{result.get('error')}")
+            return _sdk_reply(
+                f"⏪ 已回退 {n} 轮（抹除 {len(result['erased_turns'])} 个 turn，context 已回退）"
+            )
+        except Exception as e:
+            logger.exception("/rewind slash 失败")
+            return _sdk_reply(f"❌ {e}")
+    return handler
+
+
+async def _regen_push_notice(ws, channel, uid, sid, text: str):
+    """尽力把失败提示推到前端（send_text → console 内存推送 store，60s 过期）。
+
+    兜底失败不能再抛，否则会掩盖原始异常。send_text 只发 object=message &
+    status=Completed 的限制由 manager 内部处理——这里用的是专门的 send_text
+    而非 send_event（后者会把错误文本静默丢弃，见 base.py:2831）。
+    """
+    try:
+        cm = ws.channel_manager if ws is not None else None
+        if cm is None:
+            logger.warning("regen 失败提示无法发送：channel_manager 不可用")
+            return
+        await cm.send_text(channel=channel, user_id=uid, session_id=sid, text=text)
+    except Exception:
+        logger.warning("regen 失败提示发送失败（不掩盖原异常）", exc_info=True)
+
+
+
+async def _push_refresh_bubble(ws, sid, uid, channel):
+    """发信完成后推一条特殊刷新气泡，前端识别到即整页 reload。
+
+    仿 process-tools / agent-tools 的「通知气泡驱动前端刷新」成熟机制：
+    用宿主 resolver 把 session_id 反查成真 chat UUID（前端按 URL 的 chat id
+    匹配，不用 session_id 防串会话），写 console_push_store（sticky）。
+    气泡格式两行：``[SessionTools刷新]`` 固定前缀 + ``chat_id=<真 UUID>``。
+
+    反查失败不降级用 session_id（静默错数据禁令）：写 ``unknown`` + WARNING，
+    前端匹配不上自然略过，绝不误刷。尽力投递，失败不阻断 regen。
+    """
+    chat_id = "unknown"
+    try:
+        from qwenpaw.config.utils import load_config
+        from qwenpaw.app.chats.resolver import find_chat_matches
+
+        agent_id = getattr(ws, "agent_id", "") or ""
+        matches = await find_chat_matches(load_config(), sid, agent_id)
+        for m in matches:
+            cid = getattr(getattr(m, "chat", None), "id", None)
+            if cid:
+                chat_id = str(cid)
+                break
+        else:
+            logger.warning(
+                "刷新气泡 chat_id 反查无匹配：session=%s agent=%s（写 unknown，前端略过）",
+                sid[:40], agent_id,
+            )
+    except Exception as e:
+        logger.warning("刷新气泡 chat_id 反查异常：%s（写 unknown）", type(e).__name__, exc_info=True)
+    try:
+        from qwenpaw.app.console_push_store import append as push_append
+
+        # 写按会话 channel（stq:<chat_id>），不写真实 sid：各页面只 take 自己
+        # 会话的 channel，互不抢（全局单 channel 会被先 take 的非目标页面抢走）。
+        # 不碰真实 sid 下其他插件的通知；宿主 UI 按真实 sid 取，也取不到此气泡。
+        await push_append(f"stq:{chat_id}", f"[SessionTools刷新]\nchat_id={chat_id}", sticky=True)
+    except Exception as e:
+        logger.debug("刷新气泡投递失败: %s", e)
+
+
+def _make_sdk_regen():
+    """后端两段式 regen（v2.12.1 修复 slash 卡死）。
+
+    不用 replace_input 在 slash 自己的 turn 里重发——那条 turn 已被
+    recorder.start() 写成 turn.started，抹除会把当前 turn 一起抹掉，重发写入
+    即抛 transcript turn does not exist。
+
+    改为：handler 只打包命令（含要 regen 的提示词）+ 回 ack；后台 task 轮询
+    会话静止（slash reply 后 settle 瞬间完成、会话很快静止）→ 抹除 → 用全新
+    client id 起独立请求重新生成。失败走 send_text 可见提示兜底。
+    """
+    async def handler(ctx, args: str):
+        try:
+            wd, uid, channel, sid, catalog = await _sdk_ctx_info(ctx)
+            # 目标必须来自当前 context（压缩后 transcript 旧消息 cid 已不在 context）
+            rounds = list_context_user_rounds(catalog, sid, uid, channel)
+            if not rounds:
+                return _sdk_reply(
+                    "❌ 当前 context 里没有可重新生成的 user 消息（可能都已被压缩）"
+                )
+            target = rounds[-1]
+            target_cid = target["client_message_id"]
+            prompt_text = target.get("text", "")
+
+            # 捕获 workspace 裸对象（stage2 时 ctx 已退出，不能用 ctx）；
+            # 取法与宿主 plugins/_checkpoints.py:36-38 一致。
+            mgr = ctx._plugin._loader.registry.get_workspace_manager()
+            ws = await mgr.get_agent(ctx.workspace_id) if mgr else None
+            if ws is None:
+                return _sdk_reply("❌ 无法取得 workspace，重新生成中止")
+
+            task = asyncio.create_task(
+                _regen_stage2(ws, catalog, sid, uid, channel, target_cid, prompt_text)
+            )
+            _REGEN_STAGE2_TASKS.add(task)
+            task.add_done_callback(_REGEN_STAGE2_TASKS.discard)
+            return _sdk_reply("🔄 正在 regen…（稍后刷新查看）")
+        except Exception as e:
+            logger.exception("/regen slash 失败")
+            return _sdk_reply(f"❌ {e}")
+    return handler
+
+
+async def _regen_stage2(ws, catalog, sid, uid, channel, target_cid, prompt_text):
+    """等会话静止 → 抹除 → 全新 cid 新请求重新生成 → 失败 send_text 兜底。"""
+    # 轮询上限：slash turn 的 settle 不跑 LLM、瞬间完成；30s 足够宽裕。
+    # 超时后必须给可见提示，绝不让 ack 变成"永远没结果"的静默黑洞。
+    max_wait = 30.0
+    waited = 0.0
+    try:
+        while not session_idle(catalog, sid, uid, channel):
+            if waited >= max_wait:
+                await _regen_push_notice(
+                    ws, channel, uid, sid,
+                    "❌ 重新生成未执行：会话持续繁忙超时，请稍后重试。",
+                )
+                logger.warning("regen stage2 等静止超时（%ss）", max_wait)
+                return
+            await asyncio.sleep(0.5)
+            waited += 0.5
+
+        # ack 之后用户可能又发了新消息：新消息的 turn 在 target 之后，会被
+        # include_after=True 一并抹掉（不可逆数据丢失）。抹除前复核 target
+        # 是否仍是 context 最后一条带 cid 的 user；不是则放弃抹除并提示。
+        rounds_now = list_context_user_rounds(catalog, sid, uid, channel)
+        if not rounds_now or rounds_now[-1]["client_message_id"] != target_cid:
+            logger.warning("regen stage2 放弃：ack 后 context 已变（target 不再是末条 user）")
+            await _regen_push_notice(
+                ws, channel, uid, sid,
+                "❌ 重新生成未执行：期间有其他新消息，为避免误删已取消，请重试。",
+            )
+            return
+
+        # 抹除目标及之后所有 turn + 真回退 context。
+        # session_idle 已确认本会话无 running，正常一次成功；若仍被全局护栏挡
+        # （别的会话有 running），沿用有限重试，但绝不无限等。
+        result = None
+        for _ in range(6):
+            result = await erase_and_rewind(
+                catalog, sid, uid, channel,
+                client_message_id=target_cid, include_after=True,
+            )
+            if result.get("success"):
+                break
+            err = str(result.get("error") or "")
+            if "未完成" not in err:  # 非护栏错误 → 不再重试
+                break
+            await asyncio.sleep(0.5)
+        if not result or not result.get("success"):
+            reason = result and result.get("error") or "未知原因"
+            logger.warning("regen stage2 抹除失败: %s", reason)
+            await _regen_push_notice(
+                ws, channel, uid, sid,
+                f"❌ 重新生成失败（回退未完成）：{reason}，请重试。",
+            )
+            return
+
+        # 用 handler 打包的提示词（原 user 文本）；q2 决策：附件不保真。
+        text = prompt_text or (result.get("rewound_text") or "")
+        if not text:
+            logger.warning("regen stage2 提示词为空，放弃新请求")
+            await _regen_push_notice(
+                ws, channel, uid, sid,
+                "❌ 重新生成失败：未能取到原提示词，请手动重发。",
+            )
+            return
+
+        # 全新 client id → recorder 建 client:<新cid> 全新 turn，不撞被抹目标。
+        # request_context 不带 delivery_id/turn_id/regenerate_from。
+        req = {
+            "input": [{
+                "role": "user",
+                "content": [{"type": "text", "text": text}],
+                "metadata": {"qwenpaw_client_message_id": _uuid.uuid4().hex},
+            }],
+            "session_id": sid,
+            "user_id": uid,
+            "channel": channel,
+            "request_context": {"source": "slash_regen"},
+        }
+        # 完整 drain async generator 才会真正执行请求（回复落盘 transcript，前端刷新可见）
+        # 关键：宿主把 Failed/Cancelled 的 AgentResponse 作为 item yield（workspace.py:739），
+        # 不抛异常。必须逐项查 status，否则限流/模型报错会被当成成功、静默丢消息。
+        from qwenpaw.schemas import AgentResponse, RunStatus
+        # 发信后（不管成功/终态失败/抛异常）推一条特殊刷新气泡：前端识别到
+        # 立刻整页 reload，让用户看到新回复。用 finally 覆盖所有退出路径。
+        try:
+            try:
+                async with aclosing(ws.stream_query(req)) as stream:
+                    async for item in stream:
+                        if isinstance(item, AgentResponse) and item.status in (
+                            RunStatus.Failed, RunStatus.Cancelled,
+                        ):
+                            logger.warning("regen stage2 新请求终态失败: %s", item.status)
+                            await _regen_push_notice(
+                                ws, channel, uid, sid,
+                                "❌ 重新生成失败（模型未成功回复）：原消息已删除，请手动重发。",
+                            )
+                            return
+            except Exception as e:
+                # 抹除已完成不可逆：原消息已删、新回复没落盘 → 必须给可见提示。
+                logger.exception("regen stage2 新请求失败: %s", e)
+                await _regen_push_notice(
+                    ws, channel, uid, sid,
+                    "❌ 重新生成失败：原消息已删除但新回复未生成，请手动重发。",
+                )
+        finally:
+            await _push_refresh_bubble(ws, sid, uid, channel)
+    except Exception as e:
+        logger.exception("regen stage2 失败: %s", e)
+        await _regen_push_notice(
+            ws, channel, uid, sid,
+            "❌ 重新生成失败，请重试。",
+        )
+
+
+def _make_sdk_noreply():
+    async def handler(ctx, args: str):
+        text = strip_slash_command_prefix(args, "noreply")
+        if not text:
+            return _sdk_reply("❌ 请输入内容：/noreply 消息内容")
+        try:
+            wd, uid, channel, sid, catalog = await _sdk_ctx_info(ctx)
+            if catalog is None:
+                return _sdk_reply("❌ transcript 不可用")
+            # 静默记录：把用户消息写入 transcript（公开 API start/finish turn）
+            import uuid as _uuid
+            from datetime import datetime, timezone
+            from qwenpaw.schemas import Message as StoreMessage, TextContent
+            tid = f"noreply:{_uuid.uuid4().hex}"
+            now = datetime.now(timezone.utc).isoformat()
+            catalog.start_turn(session_id=sid, user_id=uid, channel=channel,
+                               turn_id=tid, created_at=now)
+            catalog.upsert_message(
+                session_id=sid, user_id=uid, channel=channel, turn_id=tid,
+                message=StoreMessage(
+                    id=_uuid.uuid4().hex, role="user",
+                    content=[TextContent(type="text", text=text)],
+                ),
+                ordinal=0, created_at=now,
+            )
+            catalog.finish_turn(session_id=sid, user_id=uid, channel=channel,
+                                turn_id=tid, status="completed")
+            return _sdk_reply("✅ 已静默记录（不触发回复）")
+        except Exception as e:
+            logger.exception("/noreply slash 失败")
+            return _sdk_reply(f"❌ {e}")
+    return handler
+
+
 class Plugin:
-    """会话增强工具插件主类。"""
+    """会话增强工具插件主类。纯 QwenPaw 2.3.1 SDK（1.2.0）实现。"""
 
-    def register(self, api: PluginApi):
-        """注册插件到 QwenPaw 系统。"""
-        logger.info("注册 Session Tools 插件...")
+    def register(self, context):
+        """用 PluginContext 注册到 QwenPaw 2.3.1。
 
-        api.register_slash_command(
-            name="rewind", handler=_handle_rewind_slash,
-            category="plugin", help_text="回退 N 轮对话，例如 /rewind 3",
-        )
-        api.register_slash_command(
-            name="fork", handler=_handle_fork_slash,
-            category="plugin", help_text="分叉新会话，例如 /fork 2",
-        )
-        api.register_slash_command(
-            name="regen", handler=_handle_regen_slash,
-            category="plugin", help_text="重新生成上一条回复",
-        )
-        api.register_slash_command(
-            name="noreply", handler=_handle_noreply_slash,
-            category="plugin", help_text="发送消息但不触发 AI 回复，例如 /noreply 好的",
-        )
+        核心功能（regen/rewind/delete）在 HTTP 端点（console WebUI）+ slash 命令
+        （任意通道）双入口，共用 session_ops 的抹除内核 erase_and_rewind / JSON 路径。
+        """
+        logger.info("注册 Session Tools 插件（SDK 1.2.0）...")
+        from qwenpaw.plugins.commands import CommandSpec
 
-        api.register_http_router(router, prefix="/session-tools", tags=["session-tools"])
-
-        logger.info("✓ Session Tools 插件注册完成")
+        context.register_command(CommandSpec(
+            name="rewind", handler=_make_sdk_rewind(),
+            help_text="回退 N 轮对话，例如 /rewind 3",
+        ))
+        context.register_command(CommandSpec(
+            name="regen", handler=_make_sdk_regen(),
+            help_text="重新生成上一轮回复（非 console 通道也可用）",
+        ))
+        context.register_command(CommandSpec(
+            name="noreply", handler=_make_sdk_noreply(),
+            help_text="静默记录消息但不触发回复，例如 /noreply 好的",
+        ))
+        # SDK context 无公开 register_http_router，走私有 _api（预期 private-import 告警）
+        underlying = getattr(context, "_api", context)
+        underlying.register_http_router(
+            router, prefix="/session-tools", tags=["session-tools"],
+        )
+        logger.info("✓ Session Tools 插件注册完成（纯 SDK 1.2.0）")
 
 
 plugin = Plugin()

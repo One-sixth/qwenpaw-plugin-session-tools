@@ -1,34 +1,19 @@
-"""会话文件读写与操作核心。
+"""会话操作核心（v2.12.0：纯 transcript 路径）。
 
-通过 QwenPaw 官方 SafeJSONSession API 读写会话文件，
-不再直接操作文件系统。
+抹除内核 erase_and_rewind 走宿主 transcript store（find_turn_for_message /
+event_log / rebuild_projections / replace_runtime_state）；定位键统一为
+client_message_id。legacy JSON 读写（SessionOperator / SafeJSONSession）已全部移除。
+get_user_content / 媒体重建等通用能力保留。
 """
 
-import asyncio
+import json
 import logging
 import re
-import sqlite3
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict
 from urllib.parse import unquote
 
 logger = logging.getLogger(__name__)
-
-
-def sanitize_filename(name: str) -> str:
-    """将文件名中的非法字符替换为 '--'，确保跨平台兼容。"""
-    return re.sub(r'[\\/:*?"<>|]', '--', name)
-
-
-# created_at 渐进窗口匹配的时间层（秒），±1s 优先命中、逐层放宽到 ±3s。
-# user 端：前端气泡时间戳与后端写盘时间常有 1~3 秒漂移（2026-11-10 v2.5.0 确立）。
-TIME_MATCH_TIERS = (1.0, 2.0, 3.0)
-
-# 助手消息区间匹配的右边界容差（秒）。
-# completed_at 为整秒截断（向下取整），快回复（首段保存距完成 <1s）时
-# 目标可能落进截断缝隙，右边界 +1s 保证覆盖（2026-11-11 v2.5.3 确立）。
-RANGE_END_TOLERANCE = 1.0
 
 
 # 宿主写盘时把附件转成给模型看的文本占位符，同时把原文件留在 media 目录。
@@ -243,993 +228,537 @@ async def resolve_identity(chat_manager, session_id: str, user_id: str,
 
 
 
-# ── scroll 簿记继承修复（v2.5.6）─────────────────────────────────────
+# ── transcript 会话分流 / client id 常量 ──────────────────────────────────
+
+# 宿主写入 user 消息 metadata 的 client id 键（runtime/console_turn_state.py:13）。
+# 抹除内核用它定位 context 截断点；前端也用它辅助定位 turn。
+CLIENT_ID_KEY = "qwenpaw_client_message_id"
+
+async def last_user_content(
+    catalog: Any,
+    session_id: str,
+    user_id: str,
+    channel: str,
+    limit: int = 100,
+) -> Dict[str, Any] | None:
+    """从 transcript 取最后一个 user 消息的完整 content + client id + turn_id。
+
+    供 SDK slash regen 用（非 console 通道无 HTTP 端点，需就地取原文后 replace_input）。
+    走 catalog.get_page 公开 API，返回 {"content": blocks, "client_message_id", "turn_id",
+    "message_id"}；取不到返回 None。
+    """
+    if catalog is None:
+        return None
+    try:
+        page = catalog.get_page(
+            session_id=session_id, user_id=user_id, channel=channel, limit=limit,
+        )
+        if page is None:
+            return None
+        msgs = getattr(page, "messages", []) or []
+        for msg in reversed(msgs):
+            if getattr(msg, "role", None) != "user":
+                continue
+            content = getattr(msg, "content", None)
+            if content is None:
+                continue
+            blocks: list[Any] = []
+            # 只保留 SDK ContentBlock 接受的字段：transcript TextContent.dump 含
+            # delta/index/status/object/msg_id 等宿主内部字段，直传 ContentBlock(**b) 会 TypeError。
+            allowed = {"type", "text", "attachment", "id", "name",
+                       "arguments", "output", "state", "metadata", "attributes"}
+            for block in content:
+                raw = block if isinstance(block, dict) else None
+                if raw is None:
+                    try:
+                        raw = block.model_dump(mode="json")
+                    except Exception:
+                        raw = {"type": "text", "text": str(block)}
+                clean = {k: v for k, v in raw.items() if k in allowed}
+                if not clean.get("type"):
+                    clean["type"] = "text"
+                blocks.append(clean)
+            if not blocks:
+                continue
+            meta = getattr(msg, "metadata", None) or {}
+            pos = meta.get("qwenpaw_transcript_position") or {}
+            return {
+                "content": blocks,
+                "client_message_id": meta.get(CLIENT_ID_KEY),
+                "turn_id": pos.get("turn_id") or meta.get("original_id"),
+                "message_id": getattr(msg, "id", None) or meta.get("original_id"),
+            }
+    except Exception:
+        logger.debug("last_user_content 读取失败", exc_info=True)
+    return None
+
+
+def list_context_user_rounds(
+    catalog: Any,
+    session_id: str,
+    user_id: str,
+    channel: str,
+    limit: int = 200,
+) -> list[dict]:
+    """从当前模型 context 列出带 client id 的 user 消息（正序，旧→新）。
+
+    供 slash rewind/regen 选目标：抹除内核 step6 在 context 里按 cid 找截断点，
+    目标必须来自 context 而非 transcript 全历史——否则压缩后 transcript 里已被
+    压进摘要的历史消息 cid 不在 context 中，抹除必然报"client id 缺失"。
+
+    压缩摘要那条 user（无 cid）自动排除。返回 [{"client_message_id", "text"}, ...]，
+    取不到返回 []。
+    """
+    lease = getattr(catalog, "_lease", None) if catalog is not None else None
+    if lease is None:
+        return []
+    try:
+        with lease(session_id=session_id, user_id=user_id, channel=channel,
+                   create=False) as handle:
+            if handle is None:
+                return []
+            store = getattr(handle, "store", None)
+            conn = getattr(store, "_conn", None) if store is not None else None
+            if conn is None:
+                return []
+            row = conn.execute(
+                "SELECT state_json FROM session_runtime WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            if row is None or not row["state_json"]:
+                return []
+            state = json.loads(row["state_json"])
+            ctx = state.get("agent", {}).get("state", {}).get("context", [])
+            if not isinstance(ctx, list):
+                return []
+            rounds: list[dict] = []
+            for m in ctx:
+                if not isinstance(m, dict) or m.get("role") != "user":
+                    continue
+                meta = m.get("metadata")
+                if not isinstance(meta, dict):
+                    continue
+                cid = meta.get(CLIENT_ID_KEY)
+                if not cid:
+                    continue  # 压缩摘要那条 user 无 cid，跳过
+                text = ""
+                content = m.get("content")
+                if isinstance(content, list):
+                    for b in content:
+                        if isinstance(b, dict) and b.get("type") == "text":
+                            text += str(b.get("text", ""))
+                elif isinstance(content, str):
+                    text = content
+                rounds.append({"client_message_id": str(cid), "text": text})
+            return rounds[-limit:] if limit else rounds
+    except Exception:
+        logger.debug("list_context_user_rounds 读取失败", exc_info=True)
+        return []
+
+
+def strip_slash_command_prefix(raw: str, name: str) -> str:
+    """剥离 slash 命令前缀（SDK 实测把整条 '/noreply xxx' 传给 handler 的 args）。
+
+    供 SDK slash handler 解析参数用；大小写不敏感，兼容有无前导空格。
+    """
+    text = (raw or "").strip()
+    prefix = "/" + name
+    if text.lower().startswith(prefix):
+        text = text[len(prefix):].lstrip()
+    return text
+
+
+# ── 抹除式历史回退内核（全抹除方案，QwenPaw 2.3.1）──────────────────────
 #
-# scroll checkpoint（会话文件 agent.scroll）里的「持久化判定位」记录着
-# 父会话已写入 history.db 的行。fork 整文件复制后，宿主 _persist_new
-# 判定这些消息「已持久化」（实际挂的是父 session_id）而全部跳过——
-# fork 会话在 scroll 数据库里看不到任何父历史（2026-11-11 实锤：
-# 11 月 fork 库中 0 行；老 fork 的行是 session-sync 迁移期批量导入的孤例）。
+# 与 P2 逻辑遮蔽（rewind_or_delete_in_transcript，只造遮蔽 turn 改 UI、不改模型
+# context = 掩耳盗铃）的本质区别：抹除式回退从 event_log 物理删除目标 turn 及
+# 之后的事实事件 → rebuild_projections 重建全部投影（UI/消息/块/runtime/FTS）
+# → 最后用 replace_runtime_state 把 agent.state.context 真截断到目标之前。
+# 下次 SESSION_LOAD 读到的 state_json 不再含被抹除轮——模型真的看不到旧回复。
 #
-# 修复组合（fork 时执行）：
-# 1. 清持久化判定位 → 宿主以 fork session_id 重新 write-through context
-# 2. 库行复制 → 父会话全部行（含已驱逐历史）挂 fork session_id，fork 后立即可查
-# 3. index 重映射 → 驱逐索引/目录卡片的 seq 换成 fork 新编号，全程自洽
+# 顺序经副本实验坐实（docs/改进方案-抹除式历史回退.md §四 F1）：
+#   删 FK 依赖 → 删 event_log → rebuild → 最后 replace_runtime_state 截断 context。
+# 先截断再 rebuild 会被 revision 覆盖（复写）。全部在单个 store._transaction()
+# （RLock + BEGIN IMMEDIATE，可重入）内，失败全回滚，禁止部分提交。
 
-# scroll checkpoint 中需要清空的「持久化判定位」（宿主 manager.to_dict 的键）。
-SCROLL_PERSIST_KEYS = (
-    "persisted_ids",    # list：已入库的 turn 消息 id
-    "persisted_tcids",  # list：已入库的 tool result id
-    "seq_by_tcid",      # dict：tcid → seq
-    "seq_by_id",        # dict：mid → [seq_lo, seq_hi]
-    "model_turn_seq",   # dict：mid → seq
-    "model_turn_nblk",  # dict：mid → 块数
-    "leaf_by_id",       # dict：mid → [seq, headline]
-)
+# context 中标记 client id 的键（与 CLIENT_ID_KEY 同，宿主 console_turn_state 写入）
+_CTX_CLIENT_KEY = CLIENT_ID_KEY
 
-# 与宿主 scroll/history.py 的 _RECALL_TOOL_NAMES 对齐：recall 工具自身的
-# 调用/结果行按 seq 直接寻址、不进 FTS 全文索引。复制时同样排除。
-RECALL_TOOL_NAMES = ("recall_history", "recall_history_python")
+# transcript_blocks.payload_json 清洗白名单（宿主内部字段 delta/index/status/
+# object/msg_id 直传 ContentBlock(**b) 会 TypeError，v2.10.2 踩过）
+_CONTENT_BLOCK_ALLOWED = {
+    "type", "text", "attachment", "id", "name",
+    "arguments", "output", "state", "metadata", "attributes",
+}
 
 
+def _truncate_state_fields(state: Dict[str, Any]) -> Dict[str, Any]:
+    """抹除后逐字段清理 agent.state（副本实验确认的处置表）。
 
-def _copy_history_rows(db_path: Path, parent_sid: str, fork_sid: str) -> Dict[int, int]:
-    """把父会话在 history.db 的全部行复制到 fork 会话名下（单事务原子）。
+    - summary：清空（非空会被前置进模型 messages → 从摘要继续看到被抹除历史）
+    - agent.scroll：pop（让宿主重建；load_state 容忍缺失）
+    - middle_context.qwenpaw_auto_memory_turn_state：清（按 reply_id 记账的陈旧指针）
+    - reply_context.reply_id：清（陈旧 delta 指针）
+    context 本身的截断由调用方按 client id 下标完成。
+    """
+    try:
+        inner = state["agent"]["state"]
+        inner["summary"] = ""
+        mc = inner.get("middle_context")
+        if isinstance(mc, dict):
+            mc.pop("qwenpaw_auto_memory_turn_state", None)
+        rc = inner.get("reply_context")
+        if isinstance(rc, dict):
+            # reply_id 是必填 str（ReplyContext 有 default_factory=_generate_id），
+            # 设 None 会让下次 AgentState.model_validate 抛 string_type 校验错误 →
+            # UNKNOWN_AGENT_ERROR。删键让 default_factory 生成新 id（语义：抹除旧
+            # 回复后下一回复用新 id，同时断掉 auto_memory 的陈旧指针）。
+            rc.pop("reply_id", None)
+        agent = state["agent"]
+        agent.pop("scroll", None)
+    except (KeyError, TypeError) as e:
+        # 禁止静默兜底：state 结构漂移时若只 debug 后返回，summary/scroll 未清
+        # → 旧历史仍可能从摘要/滚动注入模型 context，抹除退化成掩耳盗铃。显式中止。
+        raise ValueError(f"抹除 state 字段清理失败（结构异常）: {e}") from e
+    return state
 
-    包括已被 scroll 压缩驱逐的历史——它们只存在于库行、不在会话文件里，
-    是「fork 后还能查到压缩前信息」的关键一步。同步补写 FTS 全文索引，
-    行为对齐宿主 HistoryStore.append（recall 工具行排除在索引外）。
+
+def _split_context_for_erase(
+    ctx: list, cut: int, ctx_end: int, include_after: bool,
+) -> list:
+    """按抹除模式切分模型 context。
+
+    - include_after=True（regen/rewind）：截断到目标之前，ctx[:cut]。
+    - include_after=False（delete）：只挖掉目标单轮 [cut, ctx_end)，保留前后轮——
+      与 legacy messages[:start]+messages[end:] 语义一致；实测曾因无条件 ctx[:cut]
+      把 delete 目标之后的全部轮从 context 砍掉（反向掩耳盗铃），此函数即守门。
+    """
+    if include_after:
+        return list(ctx[:cut])
+    return list(ctx[:cut]) + list(ctx[ctx_end:])
+
+
+def _clean_content_blocks(raw_blocks: Any) -> list[Dict[str, Any]]:
+    """把 transcript content blocks 清洗成 SDK/前端可直接用的 dict 列表。"""
+    blocks: list[Dict[str, Any]] = []
+    for block in raw_blocks or []:
+        raw = block if isinstance(block, dict) else None
+        if raw is None:
+            try:
+                raw = block.model_dump(mode="json")
+            except Exception:
+                raw = {"type": "text", "text": str(block)}
+        clean = {k: v for k, v in raw.items() if k in _CONTENT_BLOCK_ALLOWED}
+        if not clean.get("type"):
+            clean["type"] = "text"
+        blocks.append(clean)
+    return blocks
+
+
+async def erase_and_rewind(
+    catalog: Any,
+    session_id: str,
+    user_id: str,
+    channel: str,
+    *,
+    message_id: str = "",
+    client_message_id: str = "",
+    include_after: bool = True,
+) -> Dict[str, Any]:
+    """物理抹除目标 turn（及可选之后所有 turn）并真回退模型 context。
+
+    全抹除方案统一内核：rewind / regen（include_after=True，抹除目标及之后）、
+    delete（include_after=False，只抹除目标单 turn）共用。
+
+    定位用宿主公开 API ``find_turn_for_message``——助手消息 id 也能解析到 turn
+    （实测），彻底绕开旧 P0 路径「用助手 original_id 调 get_user_message_text
+    只认 user → 409 找不到」的脆弱点，不再依赖前端 client id / regenerate 前缀。
 
     Returns:
-        {旧seq: 新seq} 映射表（按 dedup_key 配对），供驱逐索引重映射。
-
-    Raises:
-        sqlite3.Error / OSError：由调用方降级处理（fork 不因此失败）。
+        {"success", "erased_turns": [turn_id], "rewound_text": str,
+         "rewound_content": [blocks], "error": str|None}
     """
-    con = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    out: Dict[str, Any] = {
+        "success": False, "erased_turns": [], "rewound_text": "",
+        "rewound_content": [], "error": None,
+    }
+    lease = getattr(catalog, "_lease", None) if catalog is not None else None
+    if lease is None:
+        out["error"] = "catalog 不可用（无 _lease）"
+        return out
+
     try:
-        cur = con.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        try:
-            # 幂等防御：fork 名下已有行（此前复制过）则跳过 INSERT，只构建映射
-            cur.execute(
-                "SELECT 1 FROM conversation_history WHERE session_id=? LIMIT 1",
-                (fork_sid,),
+        with lease(session_id=session_id, user_id=user_id, channel=channel,
+                   create=False) as handle:
+            if handle is None:
+                out["error"] = "无法获取会话 transcript 句柄（catalog 未登记该会话）"
+                return out
+            store = getattr(handle, "store", None)
+            if store is None:
+                out["error"] = "handle 无 store"
+                return out
+
+            # 1. 定位目标 turn（助手 msg id 也能定位 → 绕开 409）
+            target_turn = store.find_turn_for_message(
+                session_id=session_id,
+                message_id=message_id or None,
+                client_message_id=client_message_id or None,
             )
-            if cur.fetchone() is None:
-                cur.execute(
-                    "INSERT INTO conversation_history "
-                    "(session_id, agent_id, kind, role, name, content, tool_call_id, "
-                    " tool_input, tool_state, headline, blocks, metadata, created_at, dedup_key) "
-                    "SELECT ?, agent_id, kind, role, name, content, tool_call_id, "
-                    "       tool_input, tool_state, headline, blocks, metadata, created_at, dedup_key "
-                    "FROM conversation_history WHERE session_id=?",
-                    (fork_sid, parent_sid),
+            if not target_turn:
+                out["error"] = "无法按消息定位 turn（请刷新页面后重试）"
+                return out
+
+            with store._transaction():
+                conn = store._conn
+
+                # 2. 无未完成 turn 才允许破坏性操作（作者纪律：真库操作前确认无 running）
+                # 终态集合含 turn.excluded（checkpoint restore 会写，transcript.py:1207）
+                running = conn.execute(
+                    "SELECT count(*) FROM event_log "
+                    "WHERE event_type='turn.started' AND turn_id NOT IN "
+                    "(SELECT turn_id FROM event_log WHERE event_type IN "
+                    "('turn.completed','turn.cancelled','turn.failed','turn.excluded'))"
+                ).fetchone()[0]
+                if running:
+                    out["error"] = f"会话有 {running} 个未完成的回合，请等回复结束后重试"
+                    return out
+
+                # 3. 抹除范围：目标及之后（rewind/regen）或仅目标（delete）
+                rows = conn.execute(
+                    "SELECT turn_id, turn_seq FROM transcript_turns "
+                    "WHERE session_id=? ORDER BY turn_seq", (session_id,),
+                ).fetchall()
+                seq_by_turn = {str(r["turn_id"]): int(r["turn_seq"]) for r in rows}
+                target_seq = seq_by_turn.get(str(target_turn))
+                if target_seq is None:
+                    out["error"] = "目标 turn 不在 transcript_turns 中"
+                    return out
+                erase_turns = [
+                    str(r["turn_id"]) for r in rows
+                    if int(r["turn_seq"]) >= target_seq
+                    and not str(r["turn_id"]).startswith("mask:")
+                ] if include_after else [str(target_turn)]
+                if not erase_turns:
+                    out["error"] = "抹除范围为空"
+                    return out
+
+                # 4. 取目标 user 原文 + client id + content（抹除前，从 transcript 读）
+                urow = conn.execute(
+                    "SELECT message_id, client_message_id FROM transcript_messages "
+                    "WHERE session_id=? AND turn_id=? AND role='user' "
+                    "ORDER BY ordinal LIMIT 1", (session_id, str(target_turn)),
+                ).fetchone()
+                target_cid = str(urow["client_message_id"]) if urow and urow["client_message_id"] else None
+                if urow is not None:
+                    brows = conn.execute(
+                        "SELECT payload_json FROM transcript_blocks "
+                        "WHERE session_id=? AND message_id=? ORDER BY ordinal",
+                        (session_id, str(urow["message_id"])),
+                    ).fetchall()
+                    raw_blocks = []
+                    for b in brows:
+                        pj = b["payload_json"]
+                        if isinstance(pj, str):
+                            try:
+                                pj = json.loads(pj)
+                            except Exception:
+                                pj = {"type": "text", "text": pj}
+                        raw_blocks.append(pj)
+                    out["rewound_content"] = _clean_content_blocks(raw_blocks)
+                    out["rewound_text"] = "".join(
+                        str(b.get("text", "")) for b in out["rewound_content"]
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    )
+
+                # 5. 读当前 state（事务内 conn，不用 read_runtime_state 的独立 ro 连接）
+                srow = conn.execute(
+                    "SELECT state_json, context_generation, current_usage_json "
+                    "FROM session_runtime WHERE session_id=?", (session_id,),
+                ).fetchone()
+                if srow is None:
+                    out["error"] = "session_runtime 缺失（无法回退 context）"
+                    return out
+                state = json.loads(srow["state_json"])
+                gen = int(srow["context_generation"])
+                usage = json.loads(srow["current_usage_json"]) if srow["current_usage_json"] else None
+
+                # 6. 定位 context 截断点：按目标 user 的 client id 找下标。
+                #    反向遍历取最后一个（对齐官方 console_turn_state.py:104-117，
+                #    client id 重发/steering 重复时截在最后一次出现，不多删有效历史）。
+                ctx = state.get("agent", {}).get("state", {}).get("context", [])
+                cut = None
+                if target_cid:
+                    for i in range(len(ctx) - 1, -1, -1):
+                        m = ctx[i]
+                        if not isinstance(m, dict) or m.get("role") != "user":
+                            continue
+                        meta = m.get("metadata")
+                        if isinstance(meta, dict) and meta.get(_CTX_CLIENT_KEY) == target_cid:
+                            cut = i
+                            break
+                if cut is None:
+                    # 找不到 client id → 显式报错（禁止静默兜底：宁可中止不猜下标）
+                    out["error"] = "无法在模型 context 中定位目标 user 消息（client id 缺失）"
+                    return out
+                # delete 的 context 右边界：从目标 user 往后到下一个 user 之前（含其 assistant/tool）
+                ctx_end = cut + 1
+                if not include_after:
+                    while ctx_end < len(ctx) and (
+                        not isinstance(ctx[ctx_end], dict) or ctx[ctx_end].get("role") != "user"
+                    ):
+                        ctx_end += 1
+
+                # 7. 删 FK 依赖（projection_turn_usage.event_seq → event_log，NO ACTION）
+                conn.execute("DELETE FROM projection_turn_usage WHERE session_id=?", (session_id,))
+                # 8. 按 turn_id 删目标及之后 event_log 行；保留 session.created 与
+                #    runtime.committed（turn_id=NULL 的 runtime 事件不在 IN 集合，天然保留）。
+                ph = ",".join("?" for _ in erase_turns)
+                conn.execute(
+                    f"DELETE FROM event_log WHERE turn_id IN ({ph})", erase_turns,
                 )
-                excl = ", ".join("?" for _ in RECALL_TOOL_NAMES)
-                cur.execute(
-                    "INSERT INTO conversation_history_fts(rowid, content) "
-                    "SELECT seq, COALESCE(content, '') FROM conversation_history "
-                    f"WHERE session_id=? AND (name IS NULL OR name NOT IN ({excl}))",
-                    (fork_sid, *RECALL_TOOL_NAMES),
+
+                # 9. rebuild_projections（从剩余 event 重建 turns/messages/blocks/
+                #    runtime/conversation_history+FTS；last runtime.committed revision 定 state）
+                from qwenpaw.app.chats.projection_rebuild import rebuild_projections
+                rebuild_projections(conn)
+
+                # 10. rebuild 之后截断 context + 清字段 + replace_runtime_state
+                #     （副本实验确认：先截断再 rebuild 会被 revision 覆盖）
+                #     generation/usage 用 rebuild 后库里的现值（revision 恢复），不用旧快照
+                after = conn.execute(
+                    "SELECT context_generation, current_usage_json "
+                    "FROM session_runtime WHERE session_id=?", (session_id,),
+                ).fetchone()
+                final_gen = int(after["context_generation"]) if after else gen
+                final_usage = (
+                    json.loads(after["current_usage_json"]) if after and after["current_usage_json"]
+                    else usage
                 )
-            # 旧→新 seq 映射：按 dedup_key 配对（会话内唯一，宿主 ux_dedup
-            # UNIQUE）。NULL dedup_key 行不参与——宿主写路径从不产生 NULL
-            # dedup_key（turn 的 mid、tool result 的 tcid/{mid}#anon{n} 恒非空）
-            old = dict(cur.execute(
-                "SELECT dedup_key, seq FROM conversation_history "
-                "WHERE session_id=? AND dedup_key IS NOT NULL", (parent_sid,)))
-            new = dict(cur.execute(
-                "SELECT dedup_key, seq FROM conversation_history "
-                "WHERE session_id=? AND dedup_key IS NOT NULL", (fork_sid,)))
-            seq_map = {old[ok]: new[ok] for ok in old.keys() & new.keys()}
-            con.commit()
-            return seq_map
-        except Exception:
-            try:
-                con.rollback()
-            except Exception:
-                pass  # rollback 失败不掩盖原始异常
-            raise
-    finally:
-        con.close()
+                state = json.loads(json.dumps(state))  # 深拷贝，避免污染原对象
+                state["agent"]["state"]["context"] = _split_context_for_erase(
+                    ctx, cut, ctx_end, include_after,
+                )
+                state = _truncate_state_fields(state)
+                store.replace_runtime_state(
+                    session_id=session_id, user_id=user_id, channel=channel,
+                    state=state, context_generation=final_gen, current_usage=final_usage,
+                )
+
+            out["erased_turns"] = erase_turns
+            out["success"] = True
+            return out
+    except Exception as e:
+        out["error"] = f"{type(e).__name__}: {e}"
+        logger.warning("erase_and_rewind 失败: %s", e, exc_info=True)
+        return out
 
 
-def _remap_scroll_index(scroll: Dict, seq_map: Dict[int, int], fork_sid: str) -> int:
-    """把 scroll.index 里的父会话 seq 重映射为 fork 会话的新 seq。
 
-    index 结构（宿主 eviction_index.to_dict）：
-    tiers → blocks → {seq_lo, seq_hi, lines: [[lo, hi, head, tail], ...]}。
-    宿主 restore 后以此重建内存索引，首次压缩重渲染目录卡片时全部使用
-    fork 自己的编号。无映射的 seq（如被 retention purge 的行）保留原值。
-    返回重映射的点数（诊断用）。
+# ── 会话静止判据（slash regen 后台 worker 轮询用）─────────────────────────
+
+def session_idle(
+    catalog: Any,
+    session_id: str,
+    user_id: str,
+    channel: str,
+) -> bool:
+    """会话是否静止（无未完成 turn），供 slash regen 后台 worker 轮询。
+
+    判据与 erase_and_rewind 护栏同源（event_log 中 turn.started 且无
+    completed/cancelled/failed/excluded 终态的 turn 计数）。差别：这里带
+    session 过滤（JOIN transcript_turns）——event_log 表无 session_id 列，
+    必须 JOIN turn 表才能把"别的会话正在生成"排除，否则别的会话 running
+    会误挡本会话 regen 直到超时。
+
+    只读：不写任何表、不加事务。catalog 不可用/句柄缺失时返回 False（保守
+    当作"未静止"，让 worker 继续轮询而非误抹除）。
     """
-    if not seq_map:
-        return 0
-    index = scroll.get("index")
-    if not isinstance(index, dict):
-        return 0
-    touched = 0
-    tiers = index.get("tiers") or index.get("levels") or []
-    for tier in tiers:
-        if not isinstance(tier, list):
-            continue
-        for block in tier:
-            if not isinstance(block, dict):
-                continue
-            for key in ("seq_lo", "seq_hi"):
-                if block.get(key) in seq_map:
-                    block[key] = seq_map[block[key]]
-                    touched += 1
-            for line in block.get("lines") or []:
-                # 病态数据防御（跨版本持久化结构）：短行/非序列跳过，
-                # 避免单个坏行让整个重映射中途放弃（留下混合态索引）
-                if not (isinstance(line, (list, tuple)) and len(line) >= 2):
-                    continue
-                for i in (0, 1):
-                    if line[i] in seq_map:
-                        line[i] = seq_map[line[i]]
-                        touched += 1
-    index["session_id"] = fork_sid
-    return touched
+    lease = getattr(catalog, "_lease", None) if catalog is not None else None
+    if lease is None:
+        return False
+    try:
+        with lease(session_id=session_id, user_id=user_id, channel=channel,
+                   create=False) as handle:
+            if handle is None:
+                return False
+            store = getattr(handle, "store", None)
+            conn = getattr(store, "_conn", None) if store is not None else None
+            if conn is None:
+                return False
+            row = conn.execute(
+                "SELECT count(*) AS n FROM event_log e "
+                "JOIN transcript_turns t ON t.turn_id = e.turn_id "
+                "WHERE e.event_type = 'turn.started' AND t.session_id = ? "
+                "AND e.turn_id NOT IN ("
+                "SELECT turn_id FROM event_log WHERE event_type IN "
+                "('turn.completed','turn.cancelled','turn.failed','turn.excluded')"
+                ")",
+                (session_id,),
+            ).fetchone()
+            n = int(row["n"]) if row is not None else 1
+            return n == 0
+    except Exception:
+        logger.debug("session_idle 读取失败", exc_info=True)
+        return False
 
 
+# ── transcript 消息详情（查看消息按钮，新会话无 sessions/*.json）──────────
 
-def find_turn_user(messages: list, idx: int) -> int:
-    """从 idx 往前找本轮的 user 消息下标；找不到返回 -1。"""
-    for i in range(idx, -1, -1):
-        msg = messages[i]
-        role = msg[0].get("role", "") if isinstance(msg, list) and msg else (
-            msg.get("role", "") if isinstance(msg, dict) else ""
-        )
-        if role == "user":
-            return i
-    return -1
+def get_message_from_transcript(
+    catalog: Any,
+    session_id: str,
+    user_id: str,
+    channel: str,
+    *,
+    client_message_id: str = "",
+) -> tuple[int | None, Dict[str, Any] | None]:
+    """从宿主 transcript 取消息完整 JSON（查看消息按钮）。
 
-
-def find_turn_end(messages: list, start: int) -> int:
-    """从 start（user 消息）往后找到下一条 user 消息为止，返回开区间右界。
-
-    一轮 = user + 该 user 之后的全部 assistant/system（工具调用链）消息。
+    唯一路径：按 client_message_id（发送时前端即写入 user 消息 metadata，立即可用）
+    精确匹配。get_page 每次最多 100 turn，按 next_before 游标翻页（从最新到最旧）。
+    返回 (index, msg_dict)；未找到 (None, None)。
     """
-    for j in range(start + 1, len(messages)):
-        msg = messages[j]
-        role = msg[0].get("role", "") if isinstance(msg, list) and msg else (
-            msg.get("role", "") if isinstance(msg, dict) else ""
-        )
-        if role == "user":
-            return j
-    return len(messages)
-
-
-class _StateProxy:
-    """最小模块代理，满足 SafeJSONSession 的 state_module 协议。"""
-
-    def __init__(self):
-        self.data: dict = {}
-
-    def state_dict(self) -> dict:
-        return self.data
-
-    def load_state_dict(self, d: dict) -> None:
-        self.data = d
-
-
-class SessionOperator:
-    """会话操作核心类 — 通过 SafeJSONSession API 读写会话文件。"""
-
-    def __init__(self, workspace_dir: Path):
-        self.workspace_dir = workspace_dir
-        from qwenpaw.app.chats.session import SafeJSONSession
-
-        self.session = SafeJSONSession(str(workspace_dir / "sessions"))
-
-    # ── 格式检测 ────────────────────────────────────────
-
-    def _detect_format(self, state: Dict) -> str:
-        """检测会话文件格式。
-
-        Returns:
-            "old": state["agent"]["memory"]["content"] 旧格式 [msg_dict, extra_list] 对列表
-            "new": state["agent"]["state"]["context"] 新格式 Msg dict 列表
-            "unknown": 无法识别
-        """
-        agent = state.get("agent", {})
-        if "memory" in agent:
-            return "old"
-        if "state" in agent:
-            return "new"
-        return "unknown"
-
-    def _get_msg_key(self, fmt: str) -> str:
-        """根据格式返回消息列表在 state 中的点号路径 key。"""
-        if fmt == "old":
-            return "agent.memory.content"
-        return "agent.state.context"
-
-    # ── 消息操作 ────────────────────────────────────────
-
-    async def get_messages(self, session_id: str, user_id: str, channel: str) -> List[Any]:
-        """获取会话消息列表。
-
-        通过 SafeJSONSession API 读取，自动检测新旧两种格式。
-
-        Args:
-            session_id: 会话 ID
-            user_id: 用户 ID
-            channel: 通道名称
-
-        Returns:
-            List[Any]: 消息列表（旧格式为 [msg_dict, extra_list] 对，新格式为 Msg dict）
-        """
-        state = await self.session.get_session_state_dict(
-            session_id,
-            user_id=user_id,
-            channel=channel,
-            allow_not_exist=False,
-        )
-        fmt = self._detect_format(state)
-
-        if fmt == "old":
-            messages = state.get("agent", {}).get("memory", {}).get("content", [])
-        elif fmt == "new":
-            messages = state.get("agent", {}).get("state", {}).get("context", [])
-        else:
-            messages = []
-
-        logger.debug("获取到 %d 条消息（格式: %s）", len(messages), fmt)
-        return messages
-
-    def _parse_timestamp(self, text: str):
-        """解析前端传来的时间戳：ISO 字符串（可带时区）或 Unix 秒数。
-
-        无时区输入按 UTC 解释（前端约定传 UTC 或 Unix 秒）；无法解析返回 None。
-        """
-        text = (text or "").strip()
-        if not text:
-            return None
-        # 尝试 ISO 格式
-        for fmt in [
-            "%Y-%m-%dT%H:%M:%S%z",     # 2026-07-12T17:46:53+00:00
-            "%Y-%m-%dT%H:%M:%S.%f%z",  # 带毫秒+时区
-            "%Y-%m-%dT%H:%M:%S.%f",    # 带毫秒无时区
-            "%Y-%m-%d %H:%M:%S%z",     # 空格分隔
-            "%Y-%m-%dT%H:%M:%S",       # 无时区
-            "%Y-%m-%d %H:%M:%S",       # 空格无时区
-        ]:
-            try:
-                return datetime.strptime(text, fmt)
-            except ValueError:
-                continue
-        # 尝试 Unix 秒数（合理范围防毫秒串误判：1e8≈1973 年，4e9≈2109 年）
-        try:
-            ts = float(text)
-            if 1e8 < ts < 4e9:
-                return datetime.fromtimestamp(ts, tz=timezone.utc)
-        except (ValueError, OverflowError):
-            pass
-        return None
-
-    def _find_assistant_by_range(
-        self,
-        msg_entries: list,
-        start_ts: float,
-        completed_at: str,
-    ) -> tuple:
-        """助手消息区间匹配（v2.5.3）：created_at ~ completed_at 自适应区间。
-
-        数学依据：助手消息顶层 created_at（首段保存时刻）必然落在
-        [发送, 完成] 区间内，区间随生成时长自适应，不受固定窗口限制。
-        右边界 +RANGE_END_TOLERANCE 容差：completed_at 为整秒截断，快回复
-        （首段保存距完成 <1s）时目标可能落进截断缝隙；左边界不放宽：
-        created_at 同为向下截断（≤ 真实发送时刻），放宽反而可能框进上一轮
-        助手消息造成歧义。
-        """
-        completed_text = (completed_at or "").strip()
-        if not completed_text:
-            raise ValueError(
-                "assistant 消息定位缺少 completed_at 参数。正常情况下前端"
-                "按钮上下文始终携带该字段，若缺失说明 QwenPaw 官方可能修改"
-                "了消息数据结构，请开发者检查并更新插件。"
+    if catalog is None or not client_message_id:
+        return None, None
+    try:
+        before = None
+        seen = 0
+        for _ in range(100):  # 防死循环：最多 100 页 = 10000 turn
+            page = catalog.get_page(
+                session_id=session_id, user_id=user_id, channel=channel,
+                before=before, limit=100,
             )
-        completed_dt = self._parse_timestamp(completed_text)
-        if completed_dt is None:
-            raise ValueError(
-                f"无法解析 completed_at: {completed_text}（请开发者检查"
-                "QwenPaw 官方消息数据结构是否变更）"
-            )
-        if completed_dt.tzinfo is None:
-            completed_dt = completed_dt.replace(tzinfo=timezone.utc)
-        end_ts = completed_dt.timestamp() + RANGE_END_TOLERANCE
-
-        matches = [
-            (i, m) for i, m, ts in msg_entries
-            if start_ts <= ts <= end_ts and self._get_role(m) == "assistant"
-        ]
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            raise ValueError(
-                f"定位消息失败，区间 [created_at, completed_at+{RANGE_END_TOLERANCE:g}s] "
-                f"内找到 {len(matches)} 条 assistant 消息，存在歧义，请刷新网页后重试"
-            )
-        return -1, None
-
-    async def find_message_by_created_at(
-        self,
-        session_id: str,
-        user_id: str,
-        channel: str,
-        created_at: str,
-        role: str = "",
-        completed_at: str = "",
-    ) -> tuple:
-        """按 created_at 定位消息。不同角色用不同策略（v2.5.3）。
-
-        - role="assistant"：区间匹配——msg.created_at ∈
-          [created_at, completed_at + 容差] 且 role=assistant。
-          completed_at 必填，缺失抛 ValueError 提示开发者（正常情况下前端
-          按钮上下文始终携带该字段）。刷新后场景有 original_id，走精确
-          匹配，不进入本方法。
-        - 其他（user / 未指定 role）：渐进窗口 ±1s → ±2s → ±3s
-          （TIME_MATCH_TIERS），每层先按 role 过滤再判定：0 条候选 → 扩窗；
-          1 条 → 命中；≥2 条 → 抛 ValueError（真歧义）。
-
-        支持两种格式的时间戳：ISO 字符串（如 "2026-07-12T17:46:53+00:00"）
-        与 Unix 秒数（如 "1783851825"）。
-        注意：无时区的 created_at 输入按 UTC 解释（前端约定传 UTC 或 Unix 秒）；
-        会话文件内无时区时间按本地 Asia/Shanghai（UTC+8）解释。
-
-        Args:
-            session_id: 会话 ID
-            user_id: 用户 ID
-            channel: 通道名称
-            created_at: 前端传来的 created_at 值（字符串形式）
-            role: 角色过滤（"user"/"assistant"），可选
-            completed_at: assistant 区间匹配的终点（前端 completed_at 字段），
-                仅 role="assistant" 时使用，必填
-
-        Returns:
-            tuple: (文件索引, 消息对象)，未找到则返回 (-1, None)
-
-        Raises:
-            ValueError: assistant 缺少/无法解析 completed_at；或窗口/区间内
-                存在多条同角色候选（歧义）
-        """
-        messages = await self.get_messages(session_id, user_id, channel)
-        if not messages:
-            return -1, None
-
-        # 解析目标时间
-        target_dt = self._parse_timestamp(created_at)
-        if target_dt is None:
-            logger.warning("无法解析 created_at: %s", created_at)
-            return -1, None
-
-        # 确保 target_dt 有时区信息
-        if target_dt.tzinfo is None:
-            target_dt = target_dt.replace(tzinfo=timezone.utc)
-
-        # 把目标时间转成 Unix 秒数
-        target_ts = target_dt.timestamp()
-
-        import datetime as _dt_mod
-        LOCAL_TZ = _dt_mod.timezone(_dt_mod.timedelta(hours=8), "Asia/Shanghai")
-
-        # 统一计算所有消息的 Unix 秒数
-        msg_entries = []  # (index, msg, msg_ts)
-        for i, msg in enumerate(messages):
-            # 提取 msg dict
-            if isinstance(msg, list) and len(msg) > 0:
-                d = msg[0]
-            elif isinstance(msg, dict):
-                d = msg
-            else:
-                continue
-
-            msg_ct = d.get("created_at", None)
-            if msg_ct is None:
-                continue
-
-            # 会话文件中的 created_at 可能是 datetime 或字符串，统一转成 Unix 秒数
-            if isinstance(msg_ct, datetime):
-                if msg_ct.tzinfo is None:
-                    msg_ct = msg_ct.replace(tzinfo=LOCAL_TZ)  # 本地时间！
-                msg_ts = msg_ct.timestamp()
-            elif isinstance(msg_ct, str):
-                try:
-                    msg_dt = datetime.fromisoformat(msg_ct)
-                    if msg_dt.tzinfo is None:
-                        msg_dt = msg_dt.replace(tzinfo=LOCAL_TZ)  # 本地时间！
-                    msg_ts = msg_dt.timestamp()
-                except (ValueError, TypeError):
-                    continue
-            else:
-                continue
-
-            msg_entries.append((i, msg, msg_ts))
-
-        # ── assistant：区间匹配（v2.5.3）──
-        if role == "assistant":
-            return self._find_assistant_by_range(msg_entries, target_ts, completed_at)
-
-        # ── user / 未指定 role：渐进窗口匹配 ±1s → ±2s → ±3s，每层先筛 role ──
-        for window in TIME_MATCH_TIERS:
-            tier = [
-                (i, m) for i, m, ts in msg_entries
-                if abs(ts - target_ts) <= window
-                and (not role or self._get_role(m) == role)
-            ]
-            if len(tier) == 1:
-                return tier[0]
-            if len(tier) > 1:
-                raise ValueError(
-                    f"定位消息失败，基于 created_at（±{window:g}s 窗口）找到 "
-                    f"{len(tier)} 条同角色匹配消息，存在歧义，请刷新网页后重试"
-                )
-            # 该层 0 条候选 → 继续下一层窗口
-
-        return -1, None
-
-    async def find_message_by_id(
-        self,
-        session_id: str,
-        user_id: str,
-        channel: str,
-        msg_id: str = "",
-    ) -> tuple[int, Any]:
-        """按消息 ID 查找消息。
-
-        按 session 文件中的 msg.id 精确匹配。
-        original_id（前端 ctx.data.metadata.original_id）就是 msg.id，
-        因此该函数同时服务于 original_id 定位。
-
-        Args:
-            session_id: 会话 ID
-            user_id: 用户 ID
-            channel: 通道名称
-            msg_id: 消息 ID（对应 msg.id，可选）
-
-        Returns:
-            tuple[int, Any]: (文件索引, 消息对象)，未找到则返回 (-1, None)
-        """
-        messages = await self.get_messages(session_id, user_id, channel)
-
-        if not msg_id:
-            return -1, None
-
-        for i, msg in enumerate(messages):
-            if isinstance(msg, list) and len(msg) > 0 and isinstance(msg[0], dict):
-                mid = msg[0].get("id", "")
-            elif isinstance(msg, dict):
-                mid = msg.get("id", "")
-            else:
-                continue
-            if mid == msg_id:
-                return i, msg
-
-        return -1, None
-
-    # ── 操作命令 ────────────────────────────────────────
-
-    async def rollback(
-        self,
-        session_id: str,
-        user_id: str,
-        channel: str,
-        n_rounds: int = 1,
-    ) -> int:
-        """撤销 N 轮对话（删除最后 N 组 user+assistant 消息）。"""
-        state = await self.session.get_session_state_dict(
-            session_id,
-            user_id=user_id,
-            channel=channel,
-            allow_not_exist=False,
-        )
-        fmt = self._detect_format(state)
-        messages = await self.get_messages(session_id, user_id, channel)
-
-        user_indices = [i for i, m in enumerate(messages) if self._get_role(m) == "user"]
-        if len(user_indices) < n_rounds:
-            raise ValueError(
-                f"只有 {len(user_indices)} 轮对话，无法撤销 {n_rounds} 轮。"
-            )
-
-        cutoff = user_indices[-n_rounds]
-        new_messages = messages[:cutoff]
-        deleted = len(messages) - len(new_messages)
-
-        key = self._get_msg_key(fmt)
-        await self.session.update_session_state(
-            session_id,
-            key,
-            new_messages,
-            user_id=user_id,
-            channel=channel,
-        )
-
-        logger.info("rollback: 删除 %d 条，保留 %d 条", deleted, len(new_messages))
-        return deleted
-
-    async def fork(
-        self,
-        source_id: str,
-        user_id: str,
-        channel: str,
-        n_rounds: int = 0,
-        new_id: str | None = None,
-        messages: List[Any] | None = None,
-    ) -> str:
-        """从源会话分叉出新会话。
-
-        通过 SafeJSONSession API 读取源会话，修改后保存到新 ID。
-        如果传入了 messages 参数，则直接使用该消息列表，跳过 n_rounds 处理。
-
-        Args:
-            source_id: 源会话 ID
-            user_id: 用户 ID
-            channel: 通道名称
-            n_rounds: 要回退的轮次数，默认 0 表示全部保留（仅在 messages 为 None 时生效）
-            new_id: 可选的新会话 ID
-            messages: 可选的消息列表，若提供则直接使用此列表（跳过 n_rounds 处理）
-
-        Returns:
-            str: 新创建的会话 ID
-        """
-        state = await self.session.get_session_state_dict(
-            source_id,
-            user_id=user_id,
-            channel=channel,
-            allow_not_exist=False,
-        )
-        fmt = self._detect_format(state)
-
-        if messages is None:
-            # 从源会话读取消息列表
-            messages = await self.get_messages(source_id, user_id, channel)
-            if n_rounds > 0:
-                user_indices = [i for i, m in enumerate(messages) if self._get_role(m) == "user"]
-                if len(user_indices) < n_rounds:
-                    raise ValueError(
-                        f"只有 {len(user_indices)} 轮对话，无法回退 {n_rounds} 轮后分叉。"
-                    )
-                cutoff = user_indices[-n_rounds]
-                messages = messages[:cutoff]
-        # else: 直接使用传入的消息列表，跳过 n_rounds 处理
-
-        # 修改 state dict
-        now = datetime.now()
-        new_id = new_id or f"fork-{now.strftime('%Y-%m-%d-%H-%M-%S')}.{now.microsecond // 1000:03d}"
-        key = self._get_msg_key(fmt)
-        state["session_id"] = new_id
-
-        # 写入新文件：一次性保存所有模块（排除 session_id，避免与 save_session_state 参数冲突）
-        modules = {}
-        for module_name, module_data in state.items():
-            if module_name == "session_id":
-                continue
-            proxy = _StateProxy()
-            proxy.data = module_data
-            if module_name == "agent":
-                if fmt == "old":
-                    proxy.data["memory"]["content"] = messages
-                else:
-                    proxy.data["state"]["context"] = messages
-                # scroll 簿记继承修复（v2.5.6）：清持久化判定位，防止宿主
-                # _persist_new 误判「已持久化」（实际挂父 session_id）而
-                # 跳过写入。old fmt 无 scroll 键，天然跳过。
-                scroll = proxy.data.get("scroll")
-                if isinstance(scroll, dict):
-                    for persist_key in SCROLL_PERSIST_KEYS:
-                        scroll.pop(persist_key, None)
-            modules[module_name] = proxy
-
-        # 库行复制 + index 重映射（v2.5.6）：把父会话在 history.db 的全部行
-        # （含已被压缩驱逐、不在 context 里的历史）复制到 fork 名下，让
-        # 压缩前信息 fork 后依然可查；驱逐索引 seq 同步换成 fork 新编号。
-        # 失败降级为纯文件 fork（仅 context 部分由 write-through 修复），
-        # 不阻塞 fork 本身。
-        scroll = None
-        agent_mod = modules.get("agent")
-        if agent_mod is not None and isinstance(agent_mod.data, dict):
-            scroll = agent_mod.data.get("scroll")
-        if isinstance(scroll, dict):
-            db_path = self.workspace_dir / "history.db"
-            if db_path.exists():
-                try:
-                    seq_map = await asyncio.to_thread(
-                        _copy_history_rows, db_path, source_id, new_id,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "fork: history.db 行复制失败，降级为纯文件 fork"
-                        "（被驱逐历史将不可查）: %s", e,
-                    )
-                else:
-                    try:
-                        remapped = _remap_scroll_index(scroll, seq_map, new_id)
-                        logger.info(
-                            "fork: history.db 行已复制 %s → %s"
-                            "（%d 行，index 重映射 %d 点）",
-                            source_id, new_id, len(seq_map), remapped,
-                        )
-                    except Exception as e:
-                        # 行已复制提交，仅重映射失败——索引功能良性
-                        #（父 seq 与 fork seq 指向内容相同的真实行），日志区分
-                        logger.warning(
-                            "fork: index 重映射失败（行已复制、历史仍可查）: %s", e,
-                        )
-
-        await self.session.save_session_state(
-            session_id=new_id,
-            user_id=user_id,
-            channel=channel,
-            **modules,
-        )
-
-        logger.info("fork: 已创建新会话 %s（格式: %s）", new_id, fmt)
-        return new_id
-
-    async def trim_last_round(
-        self,
-        session_id: str,
-        user_id: str,
-        channel: str,
-    ) -> str:
-        """移除最后一轮，返回最后用户消息文本（用于 /regen）。"""
-        state = await self.session.get_session_state_dict(
-            session_id,
-            user_id=user_id,
-            channel=channel,
-            allow_not_exist=False,
-        )
-        fmt = self._detect_format(state)
-        messages = await self.get_messages(session_id, user_id, channel)
-
-        if not messages:
-            raise ValueError("当前会话没有任何消息。")
-
-        user_indices = [i for i, m in enumerate(messages) if self._get_role(m) == "user"]
-        if not user_indices:
-            raise ValueError("当前没有用户消息，无法重新生成。")
-
-        last_idx = user_indices[-1]
-
-        # 提取最后用户消息的文本（支持新旧两种格式）
-        last_msg = messages[last_idx]
-        user_text = ""
-        if isinstance(last_msg, list) and len(last_msg) > 0:
-            content = last_msg[0].get("content", "")
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        user_text = block.get("text", "")
-                        break
-            elif isinstance(content, str):
-                user_text = content
-        elif isinstance(last_msg, dict):
-            content = last_msg.get("content", "")
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        user_text = block.get("text", "")
-                        break
-            elif isinstance(content, str):
-                user_text = content
-
-        if not user_text:
-            raise ValueError("最后一条用户消息没有文本内容，无法重新生成。")
-
-        trimmed = messages[:last_idx]
-        key = self._get_msg_key(fmt)
-        await self.session.update_session_state(
-            session_id,
-            key,
-            trimmed,
-            user_id=user_id,
-            channel=channel,
-        )
-
-        logger.info("trim_last_round: 保留 %d 条，删除 %d 条", len(trimmed), len(messages) - len(trimmed))
-        return user_text
-
-    # ── 文本+时间+邻居 三层匹配 ────────────────────────
-
-    async def find_message_by_text_time_neighbors(
-        self,
-        session_id: str,
-        user_id: str,
-        channel: str,
-        message_text: str = "",
-        message_time: str = "",
-        role: str = "",
-        prev_texts: str = "",
-        prev_times: str = "",
-        prev_roles: str = "",
-        next_texts: str = "",
-        next_times: str = "",
-        next_roles: str = "",
-    ) -> tuple[int, Any]:
-        """按文本+时间+邻居三层匹配查找消息。
-
-        第一层：按文本前缀匹配 → 得到候选列表
-        第二层：按时间（时分秒）匹配 → 缩小范围
-        第三层：按前后邻居消息的文本+时间匹配 → 唯一确定
-        仍有多条 → 抛出 ValueError
-
-        Args:
-            session_id: 会话 ID
-            user_id: 用户 ID
-            channel: 通道名称
-            message_text: 当前消息文本（必填）
-            message_time: 当前消息时间（时分秒，如 "19:52:59"）
-            role: 角色过滤（如 "user"/"assistant"）
-            prev_texts: 前 N 条邻居文本，按 ||| 分隔
-            prev_times: 前 N 条邻居时间，按 ||| 分隔
-            prev_roles: 前 N 条邻居角色，按 ||| 分隔
-            next_texts: 后 N 条邻居文本，按 ||| 分隔
-            next_times: 后 N 条邻居时间，按 ||| 分隔
-            next_roles: 后 N 条邻居角色，按 ||| 分隔
-
-        Returns:
-            tuple[int, Any]: (文件索引, 消息对象)
-
-        Raises:
-            ValueError: 存在多个匹配时
-        """
-        messages = await self.get_messages(session_id, user_id, channel)
-
-        # ── 第一层：文本匹配 ──
-        if not message_text:
-            raise ValueError("message_text 不能为空")
-
-        norm_text = message_text.strip().lower()
-        candidates = []
-
-        for i, msg in enumerate(messages):
-            msg_role = self._get_role(msg)
-            if role and msg_role != role:
-                continue
-
-            msg_text = self._get_msg_text(msg)
-            if not msg_text:
-                continue
-
-            msg_text_norm = msg_text.strip().lower()
-            if msg_text_norm.startswith(norm_text[:50]) or norm_text.startswith(msg_text_norm[:50]):
-                candidates.append((i, msg))
-
-        if not candidates:
-            return -1, None
-
-        # ── 第二层：时间匹配 ──
-        if message_time:
-            time_filtered = []
-            for i, msg in candidates:
-                msg_time = self._get_msg_time(msg)
-                if msg_time == message_time:
-                    time_filtered.append((i, msg))
-            if time_filtered:
-                candidates = time_filtered
-
-        if len(candidates) == 1:
-            return candidates[0]
-
-        # ── 第三层：邻居匹配 ──
-        prev_list = prev_texts.split('|||') if prev_texts else []
-        prev_t_list = prev_times.split('|||') if prev_times else []
-        prev_r_list = prev_roles.split('|||') if prev_roles else []
-        next_list = next_texts.split('|||') if next_texts else []
-        next_t_list = next_times.split('|||') if next_times else []
-        next_r_list = next_roles.split('|||') if next_roles else []
-
-        if prev_list or next_list:
-            neighbor_filtered = []
-            for i, msg in candidates:
-                if self._match_neighbors(
-                    messages, i,
-                    prev_list, prev_t_list, prev_r_list,
-                    next_list, next_t_list, next_r_list,
-                ):
-                    neighbor_filtered.append((i, msg))
-            if neighbor_filtered:
-                candidates = neighbor_filtered
-
-        if len(candidates) == 1:
-            return candidates[0]
-        elif len(candidates) > 1:
-            raise ValueError(
-                f"存在 {len(candidates)} 个匹配的消息，无法自动定位。"
-                "请使用控制台命令 /rewind 或 /fork 操作。"
-            )
-        else:
-            return -1, None
-
-    def _get_msg_text(self, msg: Any) -> str:
-        """从消息中提取纯文本内容。兼容新旧两种格式。"""
-        if isinstance(msg, list) and len(msg) > 0:
-            content = msg[0].get("content", "")
-        elif isinstance(msg, dict):
-            content = msg.get("content", "")
-        else:
-            return ""
-
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    return block.get("text", "")
-        return ""
-
-    def _get_msg_time(self, msg: Any) -> str:
-        """从消息的 created_at 字段提取时分秒字符串（如 '19:52:59'）。"""
-        created_at = ""
-        if isinstance(msg, list) and len(msg) > 0:
-            created_at = msg[0].get("created_at", "")
-        elif isinstance(msg, dict):
-            created_at = msg.get("created_at", "")
-
-        if not created_at:
-            return ""
-
-        # created_at 格式: "2026-07-11T19:52:59.177492" 或类似
-        try:
-            # 提取 T 后面的时间部分
-            time_part = created_at.split("T")[1] if "T" in created_at else created_at
-            # 取前 8 个字符 (HH:MM:SS)
-            return time_part[:8]
-        except Exception:
-            return ""
-
-    def _match_neighbors(
-        self,
-        messages: list,
-        current_idx: int,
-        prev_texts: list,
-        prev_times: list,
-        prev_roles: list,
-        next_texts: list,
-        next_times: list,
-        next_roles: list,
-    ) -> bool:
-        """检查当前消息的邻居是否匹配前端传过来的邻居信息。
-
-        DOM 是倒序排列（最新在上）而 session 文件是正序（最早在前），
-        因此边界消息的 prev/next 方向可能相反。越界的邻居直接跳过，
-        不要求全匹配。
-        """
-        # 检查前 N 条邻居
-        for offset in range(len(prev_texts)):
-            idx = current_idx - (offset + 1)
-            if idx < 0:
-                continue  # 越界跳过，不直接失败（DOM 倒序时最早消息无前邻居）
-
-            expected_text = prev_texts[offset]
-            expected_time = prev_times[offset] if offset < len(prev_times) else ""
-            expected_role = prev_roles[offset] if offset < len(prev_roles) else ""
-
-            msg = messages[idx]
-            msg_role = self._get_role(msg)
-            if expected_role and msg_role != expected_role:
-                return False
-
-            if expected_time:
-                msg_time = self._get_msg_time(msg)
-                if msg_time != expected_time:
-                    return False
-
-            if expected_text:
-                msg_text = self._get_msg_text(msg)
-                if not msg_text:
-                    return False
-                norm_expected = expected_text.strip().lower()
-                norm_msg = msg_text.strip().lower()
-                if not (norm_msg.startswith(norm_expected[:50]) or norm_expected.startswith(norm_msg[:50])):
-                    return False
-
-        # 检查后 N 条邻居
-        for offset in range(len(next_texts)):
-            idx = current_idx + (offset + 1)
-            if idx >= len(messages):
-                continue  # 越界跳过，不直接失败
-
-            expected_text = next_texts[offset]
-            expected_time = next_times[offset] if offset < len(next_times) else ""
-            expected_role = next_roles[offset] if offset < len(next_roles) else ""
-
-            msg = messages[idx]
-            msg_role = self._get_role(msg)
-            if expected_role and msg_role != expected_role:
-                return False
-
-            if expected_time:
-                msg_time = self._get_msg_time(msg)
-                if msg_time != expected_time:
-                    return False
-
-            if expected_text:
-                msg_text = self._get_msg_text(msg)
-                if not msg_text:
-                    return False
-                norm_expected = expected_text.strip().lower()
-                norm_msg = msg_text.strip().lower()
-                if not (norm_msg.startswith(norm_expected[:50]) or norm_expected.startswith(norm_msg[:50])):
-                    return False
-
-        return True
-
-    # ── 内部辅助 ────────────────────────────────────────
-
-    def _get_role(self, msg: Any) -> str:
-        """从消息中提取 role 字段。兼容新旧两种格式。"""
-        if isinstance(msg, list) and len(msg) > 0 and isinstance(msg[0], dict):
-            return msg[0].get("role", "")
-        if isinstance(msg, dict):
-            return msg.get("role", "")
-        return ""
-
-    async def _load_and_check_messages(
-        self,
-        session_id: str,
-        user_id: str,
-        channel: str,
-    ) -> List[Any]:
-        """加载消息列表，空列表时抛出 ValueError。"""
-        try:
-            messages = await self.get_messages(session_id, user_id, channel)
-        except Exception as e:
-            raise ValueError(
-                "会话不存在，请先在当前会话发送几条消息。"
-            ) from e
-        if not messages:
-            raise ValueError("当前会话没有任何消息。")
-        return messages
-
-    async def _update_content(
-        self,
-        session_id: str,
-        user_id: str,
-        channel: str,
-        messages: List[Any],
-        expect_count: int | None = None,
-    ):
-        """更新会话文件中的消息列表。
-
-        通过 SafeJSONSession.update_session_state() API 写入，
-        自动检测格式，原子写入 + 写入锁保护。
-
-        expect_count 不为 None 时做乐观并发校验：写入前重新读一次磁盘，
-        若消息总数 != expect_count，说明「读取 → 写回」期间 agent 追加了
-        消息，放弃写入抛 SessionChangedError，避免静默覆盖导致丢消息。
-        """
-        state = await self.session.get_session_state_dict(
-            session_id,
-            user_id=user_id,
-            channel=channel,
-            allow_not_exist=False,
-        )
-        fmt = self._detect_format(state)
-        if expect_count is not None:
-            current = (
-                state.get("agent", {}).get("memory", {}).get("content", [])
-                if fmt == "old"
-                else state.get("agent", {}).get("state", {}).get("context", [])
-            )
-            if len(current) != expect_count:
-                raise SessionChangedError(
-                    f"会话在操作期间被修改（{expect_count} → {len(current)} 条），"
-                    "为避免覆盖新消息已中止写入，请重试"
-                )
-        key = self._get_msg_key(fmt)
-        await self.session.update_session_state(
-            session_id,
-            key,
-            messages,
-            user_id=user_id,
-            channel=channel,
-        )
-
-
-class SessionChangedError(RuntimeError):
-    """会话在「读取 → 写回」之间被追加/修改（并发写入），写入已中止。"""
+            if page is None:
+                return None, None
+            msgs = list(getattr(page, "messages", []) or [])
+            if not msgs:
+                return None, None
+            for m in msgs:
+                meta = getattr(m, "metadata", None) or {}
+                if (isinstance(meta, dict)
+                        and meta.get(CLIENT_ID_KEY) == client_message_id):
+                    return seen, _message_to_dict(m)
+            seen += len(msgs)
+            if not getattr(page, "has_more", False):
+                break
+            before = getattr(page, "next_before", None)
+            if before is None:
+                break
+        return None, None
+    except Exception:
+        logger.debug("get_message_from_transcript 失败", exc_info=True)
+        return None, None
+
+
+def _message_to_dict(msg: Any) -> Dict[str, Any]:
+    """宿主 Message → 可展示 dict（model_dump(json)；失败回退最小结构）。"""
+    try:
+        return msg.model_dump(mode="json")
+    except Exception:
+        meta = getattr(msg, "metadata", None) or {}
+        return {
+            "id": getattr(msg, "id", None),
+            "role": str(getattr(msg, "role", "")),
+            "content": getattr(msg, "content", None),
+            "metadata": meta,
+        }

@@ -1,6 +1,222 @@
 # Changelog
 
 本文件记录 qwenpaw-plugin-session-tools 的所有重要变更。
+## [2.12.2] - 2026-12-19
+
+### Added（slash `/regen` 发信后自动刷新页面）
+- 后端 stage2 发信后（`stream_query` drain 结束，不管成功/Failed/异常）推一条特殊气泡 `[SessionTools刷新]\nchat_id=<真 UUID>`（sticky），仿 process-tools/agent-tools 的通知气泡驱动刷新机制；chat_id 用宿主 `find_chat_matches` 从 session_id 反查，反查失败写 `unknown`（不降级 session_id）。
+- 没走到发信的路径（idle 超时/ack 后新消息/抹除失败/提示词空）不推刷新气泡。
+- **消费语义（作者最终定稿）**：气泡写按会话 channel `stq:<chat_id>`；前端 5s 探测只对当前会话 channel 做 `take` 消费（读走即移除），各页面只取自己会话的、互不抢（全局单 channel 会被先 take 的非目标页面抢走致目标页刷不了，已放弃）。凡识别专用头部按尾行 chat_id 判断是否当前会话——是才 reload，否则静默丢掉。其他插件通知在真实 sid 下、本探针不读不消费；天然幂等，无残留气泡、不会“莫名其妙多一次刷新”。store 超时：60s 未取自动清除、500 条上限丢最旧。
+- 前端 `frontend/index.js` 独立探针 IIFE：单次闸 + reload 前 URL 复核；`document.hidden` 页面后台时暂停轮询、回前台 `visibilitychange` 立刻补一次；标识与 process-tools(qpt)/agent-tools(qat) 全分开。宿主 UI 按真实 sid 取，取不到专用 channel → 无 toast 副作用。
+- 两路对抗复审（E=CONCERNS、F=BLOCKER）；F 的 BLOCKER（reload+return 早于 seen 落盘循环刷新）促使改用消费语义（take 读走即删），从根上消除，sessionStorage/saveSeen 全删。三条“不推”路径补测试。
+- 新增 `test_regen_stage2.py` 相关测试；真实副本 E2E 验证「两条写同一 channel / 一次 take 全消费 / 再 take 为空无残留」通过。
+
+
+## [2.12.1] - 2026-12-19
+
+### Fixed（slash 命令目标选择对齐 context，修复压缩后回退失败）
+- 🔴 `/rewind` / `/regen` 原从 transcript 全历史倒数选目标，但抹除内核 step6 按 cid 在**当前压缩后 context** 找截断点。
+  上下文压缩后 transcript 旧消息的 cid 已不在 context 中 → `/rewind 1/2` 报「client id 缺失」。
+- 新增 `list_context_user_rounds()`：从 `session_runtime.state_json` 的 context 里列出带 cid 的 user 消息（旧→新，自动排除压缩摘要那条无 cid 的 user）。
+  `/rewind N` 从 context 倒数第 N 条选目标、`/regen` 取 context 最后一条，两者都传 `client_message_id` 给内核，与气泡按钮口径一致。
+- `/rewind N` 超出 context 可回退轮次时，明确提示「更早的轮次已被上下文压缩，无法精确回退」，并列出当前可回退轮次（最近优先），不再报难懂的「client id 缺失」。
+- `/regen` 原 `last_user_content`（transcript 最后 user）改为 context 选择；plugin.py 移除该 import（helper 本身保留、测试仍覆盖）。
+- 真实验证：压缩后 context 只剩 1 条真实 user，`/rewind 1` 正确选中它、`/rewind 2/3` 正确提示已被压缩。63 passed。
+
+
+
+### Fixed（slash `/regen` 后端两段式，修复抹除后重发卡死）
+- 真机 `/regen` 抹除成功后用 `replace_input` 在当前 slash turn 重发 → `transcript turn does not exist` / `event idempotency conflict`，输出半截卡死、刷新后 user 提问消失。
+- 改为后端两段式：handler 打包命令（target cid + 提示词）+ 回 ack；后台 task 轮询 `session_idle`（带 session 过滤，避免别的会话误挡）→ 抹除目标及之后 → 全新 client id 新请求重新生成，不依赖前端。
+- 失败兜底走 `send_text`（`send_event` 会把错误文本静默丢弃）；drain 逐项检查 `AgentResponse.status`，Failed/Cancelled 也发可见提示（宿主把它们 yield 而非抛异常，不查会静默丢消息）。
+- 抹除前复核 target 仍是 context 末条 user，ack 后若有新消息则放弃抹除并提示，避免 `include_after` 误删用户新消息。
+- 新增 `test_regen_stage2.py` 覆盖新路径与两条 HIGH；真实副本 E2E 验证 idle 三态/跨会话隔离/两 HIGH 修复通过。
+
+
+
+## [2.12.0] - 2026-12-19
+
+### Changed（定位键统一为 client_message_id，全面废弃 original_id + 砍掉 legacy）
+- 🔴 定位键只认 `client_message_id`（= turn_id 剥 `client:` 前缀的裸 uuid，user 消息发送时前端即写入）。
+  `original_id` 由服务端回填、新消息刚到达时尚未就绪（用户实测必须刷新才出现），已全面废弃。
+- 🔴 根因实证：宿主 `find_turn_for_message` 只接受 `message_id` / `client_message_id` 两参数，
+  无 `turn_id` 参数；`turn_id` 本质是 `client:` + 裸 uuid，前端助手气泡从 turn_id 剥前缀归一化。
+  client id 的 `ORDER BY created_at DESC LIMIT 1` 天然符合重发"截在最后一次"语义。
+- 🔴 legacy JSON 路径整体砍掉：老会话已全量迁移（实测 310 个迁移 / 74 个未迁含早期时间戳、
+  sub-* 子会话、wechat/wecom 通道）。删 `SessionOperator` / `SessionChangedError` /
+  `session_file_exists` / `sanitize_filename` / `_ensure_operator` / `_locate_message` 及全部 legacy 分支。
+- 四按钮（rewind/delete/regen/inspect）+ 四 HTTP 端点 + slash 命令统一走 client id；
+  `get_message_from_transcript` 删 original_id 匹配分支，只按 client id 检索。
+- 测试同步改为纯 client id，无未通过；覆盖率随死代码清理上升。
+
+
+## [2.11.0] - 2026-12-18
+
+### Changed（重大架构变更：抹除式历史回退，取代 P2 掩耳盗铃遮蔽）
+- 🔴 根因：P2 逻辑遮蔽只造遮蔽 turn 改 UI 展示、**不改模型 context**——旧问答仍完整留在
+  `session_runtime.state_json` 的 `agent.state.context`，`SessionLoadHook` 每请求读它 → 模型仍看旧回复（掩耳盗铃）。
+- 🔴 新增统一内核 `erase_and_rewind()`（session_ops.py）：在 `catalog._lease` + `store._transaction()`（RLock + BEGIN IMMEDIATE，可重入）内——
+  `find_turn_for_message`（助手 msg id 也能定位，绕开助手气泡 regen 的 409）→ 无 running turn 检查 →
+  删 `projection_turn_usage`（FK 依赖）→ 按 turn_id 删 `event_log`（保留 session.created/runtime.committed）→
+  `rebuild_projections` 重建全部投影 → **最后** `replace_runtime_state` 真截断 context + 清 summary/scroll/reply_id/auto_memory。
+  顺序经副本实验坐实：先截断再 rebuild 会被 revision 覆盖（复写）。
+- 🔴 三入口（http_regen/rewind/delete）+ SDK slash regen/rewind 全走内核；regen 不再返回 `regenerate_from`
+  （前端走普通重发，新回复追加为最新轮）；delete 从 context 挖掉该轮、regen/rewind 截断到目标之前。
+- **彻底移除回退路径**（作者要求，官方遮蔽有 bug）：删除 P2 遮蔽 helper
+  （`rewind_or_delete_in_transcript`/`make_mask_turn_id`/`is_last_turn`）与 P0 官方契约回退分支
+  （`regen_target_from_transcript`/`regen_content_by_client_id`/`regenerate_from`）；无开关、无双分支。
+  legacy 老会话 regen 也改物理删 JSON（不走官方遮蔽契约）。
+- 4 路子 agent 复审（技术风险/context/完整性/源码对照）+ 主会话副本实验 + 内核 e2e（regen/rewind/delete/助手id 四场景）
+  验证：context 28→26 真回退、summary/scroll/reply_id/auto_memory 全清、session.created 保留、integrity ok。
+- 新增内核防御分支、content 清洗、state 字段清理的单元测试，测试套件无未通过。
+- 🔴 四路子 agent 对抗复审（代码/数据库取证/宿主源码/端到端）后修复（逐条抽验，非盲信）：
+  - **delete 中间轮过度截断**（3 路实锤）：`ctx[:cut]` 会把目标之后所有轮从模型 context 砍掉（反向掩耳盗铃）→
+    抽 `_split_context_for_erase()`：delete 用 `ctx[:cut]+ctx[ctx_end:]` 挖单轮保留后续，regen/rewind 仍截断到目标前。
+    副本复验 delete 中间轮 28→26 只挖目标轮、后续 10 轮全保留；4 个守门测试。
+  - **cut 正向首匹配**：改反向末匹配，对齐官方 `console_turn_state.py:104`（client id 重复时不多删）。
+  - **running 终态漏 `turn.excluded`**：加入终态集合（checkpoint restore 会写，否则误判未完成而阻断抹除）。
+  - **state 字段静默兜底**：`_truncate_state_fields` 结构异常改显式抛错（禁止静默兜底）。
+  - 🔴 **真机 reply_id=None 崩溃**（用户实测 rewind 后追问报 `UNKNOWN_AGENT_ERROR`）：抹除时把
+    `reply_context.reply_id` 设为 None，但 ReplyContext.reply_id 是必填 str（default_factory），
+    `AgentState.model_validate` 抛 string_type → 会话加载失败。改为**删键**让 default_factory 补新 id。
+    新增守门测试直接跑 `AgentState.model_validate`；已用官方 replace_runtime_state 修复受损会话
+    （备份 `.bak-replyid-fix`，AgentState reload OK、context 完整、integrity ok）。
+  - 🔴 **查看消息按钮失效**（用户实测第二按钮损坏）：`http_get_message` 完全依赖 sessions/*.json，
+    新会话无 JSON → 必然失败。新增 `get_message_from_transcript()`：分页遍历 `catalog.get_page`（limit≤100，
+    按 next_before 游标翻页），按 original_id（`m.id`/`metadata.original_id` 同值）或 created_at 渐进窗口
+    （naive UTC 统一时区）定位，返回 `Message.model_dump` 完整 JSON。端点加 legacy 分流。真实 fork 会话
+    实测三方式定位全命中、翻页命中早期消息；+5 测试。
+  - **定位简化（作者确认：老会话气泡也有 original_id/turn_id，彻底移除时间定位）**：
+    前端 4 按钮（rewind/delete/regen/inspect）去掉 created_at 死区拦截、completed_at 强制校验、role 过滤与
+    created_at 传参，只按 original_id 定位；属性未就绪（问答后立刻点击）提示再次点击/刷新。
+    后端 `_locate_message`/4 端点签名只留 original_id，`get_message_from_transcript` 签名只剩 original_id；
+    删除整套时间定位 machinery：`TIME_MATCH_TIERS`/`RANGE_END_TOLERANCE`/`_parse_timestamp`/
+    `_find_assistant_by_range`/`find_message_by_created_at`（session_ops.py），legacy 分支也只用 original_id。
+    清理 43 个时间定位测试 + 死 helper（make_msg/make_old_msg/LOCAL_TZ/getBubbleRole）。
+    真实 catalog 实测 user/助手/翻页消息全命中。
+  - 已知可接受残留：`conversation_history`/history.db 的 recall 层仍含被抹原文（非自动注入模型，仅 FTS 检索可见）。
+  - 待真机验证：slash 抹除模式下是否因 running 检查自锁（静态追链未证实）。
+
+
+
+
+## [2.10.2] - 2026-12-18
+
+### Fixed（slash regen 的 ContentBlock 构造）
+- 🔴 真机 `/regen` 报 `❌ ContentBlock`：transcript 的 `TextContent.model_dump` 含宿主内部字段
+  （delta/index/status/object/msg_id），SDK `ContentBlock(**b)` 不接受。
+  `last_user_content()` 返回前按白名单过滤，只留 SDK 接受的字段。新增 1 个测试（93 passed）。
+
+
+## [2.10.1] - 2026-12-18
+
+### Fixed（slash 参数含命令前缀）
+- 🔴 SDK 实测：slash handler 收到的 `args` 是整条命令（如 `/noreply hello`），非纯参数。
+  新增 `strip_slash_command_prefix()`（session_ops.py）剥离 `/name` 前缀，rewind/noreply 参数解析修正。
+  真机验证 `/noreply` 写入的正文从"/noreply xxx"修正为纯文本"xxx"。
+- 新增 2 个参数解析测试。92 passed / 0 failed。
+
+
+## [2.10.0] - 2026-12-18
+
+### slash 命令完整功能（支持非 console 通道）
+- 🔴 slash 从"提示用按钮"的降级版改为**完整实现**，服务于 wechat/wecom 等非 console 通道
+  （HTTP 端点固定 console，非 console 只能靠 slash）：
+  - `/rewind [N]`：用 `ctx.identity` 的真实 user_id/channel/session_id + `ctx.workspace_ops`
+    拿目录，自建 TranscriptCatalog；新会话定位倒数第 N 条 user → P2 逻辑遮蔽，legacy 走 JSON rollback。
+  - `/regen`：取最后 user 原文（含附件）→ 遮蔽旧轮 → `CommandResult(replace_input)` 重发。
+    非 console 通道不能走原生契约（`prepare_console_regeneration` 硬校验 channel=="console"），
+    故统一用"遮蔽 + replace_input"，对所有通道通用。
+  - `/noreply`：把用户消息写入 transcript（catalog.start_turn/upsert_message/finish_turn）
+    或 legacy JSON，不触发 agent 回复。
+- 新增 `last_user_content()` helper（session_ops.py）。命令名用工厂函数绑定
+  （CommandContext 无 `command` 字段，旧降级版的 `ctx.command` 是隐性 bug）。
+- 静态检查 compatible；测试 90 passed / 0 failed。
+
+
+## [2.9.0] - 2026-12-18
+
+### 纯 QwenPaw 2.3.1 SDK（移除旧版兼容）
+- 🔴 按"2.3.1 是大更新、无需兼容旧版"的决定，**移除插件里全部旧 PluginApi 兼容路径**：
+  - `plugin.json` 新增 `sdk: {version: "1.2.0", capabilities: [commands, logging, storage, config, messages]}`；
+    宿主据此向 `register()` 传 PluginContext（而非旧 PluginApi）。
+  - `register()` 改为纯 SDK：`context.register_command(CommandSpec)` 注册 slash（CommandResult 语义，
+    辅助入口提示用气泡按钮）+ `context._api.register_http_router` 注册核心 HTTP 端点。
+  - 删除 3 个旧 slash handler（`_handle_rewind/regen/noreply_slash`）及其孤儿 import
+    （`Msg`/`TextBlock`/`PluginApi`）。旧版 `register_slash_command` 分支彻底移除。
+- SDK 静态检查：`qwenpaw.plugins.check` → `compatibility: compatible`（sdk_version 1.2.0 合法）；
+  3 处 private-import/private-context（`get_agent_for_request`/`_api`/`SafeJSONSession`）为换皮不换骨既定基线，预期告警不拒载。
+- 测试：90 passed / 0 failed。
+
+
+## [2.8.0] - 2026-12-18
+
+### 全面适配 QwenPaw 2.3.1（P1/P2/P3）
+- 🔴 **P1 fork 全面下线**：删除 `_handle_fork_slash`、`http_fork` 端点、slash 注册、
+  `SessionOperator.fork()` + 三步修复（`_copy_history_rows`/`_remap_scroll_index`）、
+  前端 `makeForkButton` + 两处按钮注册、413 行 fork 测试、`scripts/drill_real_db.py`、
+  README/plugin.json fork 文案。分叉改用 QwenPaw 原生 Turn fork。测试 100→87（保留功能不回退）。
+- 🔴 **P2 rewind/delete/旧气泡 regen 改走 transcript**：新会话（无 `sessions/*.json`）不再 500。
+  逻辑遮蔽方案（实测可行）：给目标 turn 造轻量遮蔽者（`start_turn(replaces_turn_id=...)`
+  + `finish_turn(completed)`），UI 隐藏目标而事实保留、可逆、幂等。
+  - rewind：遮蔽目标及之后所有 turn，返回用户原文回填输入框
+  - delete：遮蔽目标单 turn（一轮=user+assistant+tools）
+  - 旧气泡 regen：先遮蔽旧轮再普通重发（官方只认最后一轮的 context 回退，旧轮 context 不回退是边界）
+  - legacy 老会话仍走原 JSON 路径
+  - 新增 `rewind_or_delete_in_transcript` / `is_last_turn` / `make_mask_turn_id` helper
+- 🟠 **P3 SDK 双兼容就绪**：`register()` 自动识别 PluginApi（旧）/PluginContext（新 SDK），
+  两条路径都注册 HTTP router；新 SDK 的 slash 用 CommandSpec + CommandResult 诚实降级提示。
+  `qwenpaw_version.min` 2.0.0→2.3.1。**plugin.json 暂不加 sdk 字段**（当前宿主走旧 API 工作正常，
+  保留 SDK 路径代码供宿主升级时启用）。
+- 边角清理：删除孤儿 import（plugin.py:sanitize_filename、session_ops.py:asyncio/sqlite3）、过时注释。
+- 测试：90 passed / 0 failed。
+
+
+## [2.7.2] - 2026-12-18
+
+### Fixed（🔴 regen 空 content → MODEL_EXECUTION_ERROR）
+- 🔴 **根因**：新会话 regen 时，`getRegenContent()` 只读 `ctx.data.input[0].content`，点助手气泡时
+  input 为空 → 返回 null → 后端见有 `regen_client_id` 就走 `rewind_text=""` 分支不查库 →
+  空 content 送进模型 → 宿主 no-text debounce 吞掉 → "The model returned an empty answer" /
+  `MODEL_EXECUTION_ERROR`。实测第一次 regen 起就存在（user text block `text=''`）。
+- 🔴 **修法**：后端 content 优先级改为「前端 regen_content → 按 client id 从 transcript 公开 API
+  反查完整 content blocks → rewind_text 纯文本兜底」；全空则报 409，绝不送空输入。
+  新增 `regen_content_by_client_id()`（走 catalog.get_page，按 `qwenpaw_client_message_id`
+  匹配 user 消息，取 content blocks，不碰私有 _conn）。前端不变（助手气泡本就不传 content，
+  后端现在能自己查到原文）。
+- 新增 3 个 helper 测试（命中/角色过滤/异常降级），共 100 passed / 0 failed。
+
+
+## [2.7.1] - 2026-12-18
+
+### Added（跳过确认开关，供自动化/受控环境）
+- 🟠 破坏性操作（regen/rewind/fork/delete）的 `confirm()` 二次确认可通过"环境变量"关闭：
+  `confirmAction()` 包装 4 处确认，开关为真时直接放行、不弹框。
+- 开关读取来源（任一为真即生效）：`window.SESSION_TOOLS_SKIP_CONFIRM`、
+  `window.__ENV__.SESSION_TOOLS_SKIP_CONFIRM`、`localStorage SessionTools.skipConfirm='true'`、
+  URL 参数 `?st_skip_confirm=1`。默认行为不变（仍弹确认）。
+
+
+## [2.7.0] - 2026-12-17
+
+### Changed（P0：regen 走 QwenPaw 2.3.1 原生契约 qwenpaw_regenerate_from）
+- 🔴 **regen 不再删会话消息**：`/regen` 去掉 `op._update_content()`（旧模型删 JSON 后重发），
+  改为返回 `regenerate_from`，前端 POST `/console/chat` 带顶层
+  `request_context.qwenpaw_regenerate_from`。宿主在 SESSION_LOAD 阶段内存回退 context，
+  并用 `replaces_turn_id`/`superseded_at` 遮蔽旧轮——修复"模型上下文已清、UI 仍显示旧消息"。
+- 🔴 **新会话可用**：v2.3.1 新会话无 `sessions/*.json`，旧 `/regen` 必抛 `AgentStateError`。
+  新增分支用前端用户气泡自带 `metadata.qwenpaw_client_message_id`（实测与 context 一致）
+  作为定位键 + 气泡 content 回灌，不碰 JSON、不查 transcript。
+- 🟠 **定位形态写死**：client id 用裸字符串（prepare 字符串分支）；legacy 用
+  `{"message_id": <context user id>}`（dict 分支）；禁用 `{"client_message_id":...}`（prepare 不认）。
+- 🟠 **两类气泡都可定位（作者实测发现）**：用户气泡取 `input[0].metadata.qwenpaw_client_message_id`；
+  助手气泡取 `output[0].metadata.qwenpaw_transcript_position.turn_id`（形如 `client:<uuid>`，去掉前缀即本轮 user client id）。
+  实测该值 == context 最后 user 的 client id == prepare 匹配值（MATCH=True）。助手气泡 regen 不再依赖 catalog 兜底。
+- 🟠 **配套**：`channel` 用解析结果断言 == "console"；停流传真实 user_id；
+  client id fallback 保留 crypto.randomUUID。
+- ⚠️ **范围**：只覆盖最后一轮 regen（官方只认最后 user turn）；旧气泡 regen 走兜底/提示。
+  新会话附件暂简化为纯文本回灌（用户确认）。三层交叉复审 + 抽验后实施。
+
 
 ## [2.6.5] - 2026-11-29
 
