@@ -1,14 +1,13 @@
 """会话增强工具插件 — WebUI 按钮 + HTTP API（纯 QwenPaw 2.3.1 SDK 1.2.0）
 
-v2.12.0 起定位键统一为 client_message_id（= turn_id 剥 client: 前缀的裸 uuid，
-user 消息发送时前端即写入）：original_id 全面废弃（服务端回填、新消息到达时尚未就绪），
-legacy JSON 路径整体砍掉（老会话已全量迁移到 transcript）。
+消息定位键为 client_message_id 或 turn_id（legacy 老会话如 legacy:N），至少一个：
+original_id 全面废弃（服务端回填、新消息到达时尚未就绪），legacy JSON 路径整体砍掉。
 
 架构说明：
 - 命令用 SDK CommandSpec + CommandResult 注册（slash 为辅助入口，提示用气泡按钮）
 - 核心功能（regen/rewind/delete/inspect）全在 HTTP 端点，走 context._api 注册
-- 所有端点只认 client_message_id；内核 find_turn_for_message(client_message_id=裸uuid)
-  精确定位 turn，助手 msg id / turn_id 均归一化到该键
+- 端点接收 client_message_id / turn_id，透传抹除内核 step1：优先 find_turn_for_message，
+  turn_id 给定时跳过并按 transcript_turns 定位（两键都给须反查归属一致）
 - 抹除内核 erase_and_rewind：单事务内删 event → rebuild → 真截断模型 context
   （无遮蔽/官方契约回退路径）
 
@@ -44,8 +43,8 @@ logger = logging.getLogger(__name__)
 # task 完成后自动从集合移除。
 _REGEN_STAGE2_TASKS: set = set()
 
-# 已废弃 legacy JSON 路径（v2.12.0）：老会话已全量迁移到 transcript，
-# 定位键统一为 client_message_id（= turn_id 剥 client: 前缀，发送时即写入）。
+# 已废弃 legacy JSON 路径：老会话已全量迁移到 transcript，
+# 定位键为 client_message_id 或 turn_id（legacy 老会话形如 legacy:N）。
 
 # HTTP 路由器
 router = APIRouter()
@@ -137,18 +136,21 @@ async def _resolve_identity(request: Request, session_id: str, user_id: str,
 @router.post("/session/{session_id}/rewind")
 async def http_rewind(request: Request, session_id: str,
                        user_id: str = Query(...), channel: str = Query(...),
-                       client_message_id: str = Query(default="")):
+                       client_message_id: str = Query(default=""),
+                       turn_id: str = Query(default="")):
     """回退：物理抹除目标及之后所有轮次，返回被回退的用户文本供前端回填。
 
     唯一路径：transcript 全抹除内核 erase_and_rewind（物理删 event + rebuild
-    + 真回退模型 context）。定位键只认 client_message_id（= turn_id 剥前缀，
-    user 消息发送时即写入；老会话已全量迁移，无 legacy 分支）。
+    + 真回退模型 context）。定位键为 client_message_id 或 turn_id（legacy 老会话
+    形如 legacy:N），至少一个；抹除内核 step4/5 不变，step6/step10 见 session_ops。
     """
     try:
-        if not client_message_id:
+        client_message_id = client_message_id.strip() if isinstance(client_message_id, str) else ""
+        turn_id = turn_id.strip() if isinstance(turn_id, str) else ""
+        if not client_message_id and not turn_id:
             raise HTTPException(
                 status_code=400,
-                detail="缺少 client_message_id（消息属性可能尚未就绪，请等几秒后或刷新页面后重试）",
+                detail="缺少定位键（client_message_id 与 turn_id 均为空，该消息无可定位标识）",
             )
         user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
         await _stop_session_stream(request, session_id, channel)
@@ -157,7 +159,7 @@ async def http_rewind(request: Request, session_id: str,
         catalog = getattr(ws, "transcript_store", None)
         result = await erase_and_rewind(
             catalog, session_id, user_id, channel,
-            client_message_id=client_message_id, include_after=True,
+            client_message_id=client_message_id, turn_id=turn_id, include_after=True,
         )
         if not result.get("success"):
             raise HTTPException(status_code=409, detail=result.get("error") or "回退失败")
@@ -179,18 +181,21 @@ async def http_rewind(request: Request, session_id: str,
 async def http_regen(request: Request, session_id: str,
                       user_id: str = Query(...), channel: str = Query(...),
                       regen_client_id: str = Query(default=""),
-                      regen_content: str = Query(default="")):
+                      regen_content: str = Query(default=""),
+                      turn_id: str = Query(default="")):
     """重新生成：物理抹除目标及之后轮次并真回退模型 context（全抹除方案）。
 
     唯一路径：transcript 全抹除内核 erase_and_rewind（物理删 event → rebuild →
-    最后 replace_runtime_state 截断 context）。定位键只认 regen_client_id
-    （= turn_id 剥前缀，发送时即写入）。返回 rewound_content 供前端普通重发。
+    最后 replace_runtime_state 截断 context）。定位键为 regen_client_id 或 turn_id
+    （legacy 老会话形如 legacy:N），至少一个。返回 rewound_content 供前端普通重发。
     """
     try:
-        if not regen_client_id:
+        regen_client_id = regen_client_id.strip() if isinstance(regen_client_id, str) else ""
+        turn_id = turn_id.strip() if isinstance(turn_id, str) else ""
+        if not regen_client_id and not turn_id:
             raise HTTPException(
                 status_code=400,
-                detail="缺少 regen_client_id（消息属性可能尚未就绪，请等几秒后或刷新页面后重试）",
+                detail="缺少定位键（regen_client_id 与 turn_id 均为空，该消息无可定位标识）",
             )
         # 前端 window.currentUserId/currentChannel 已废弃恒兜底 default/console；
         # 从宿主 ChatSpec 解析真实身份，避免多用户部署下定位与发送打到不同 chat。
@@ -203,7 +208,7 @@ async def http_regen(request: Request, session_id: str,
         catalog = getattr(ws, "transcript_store", None)
         result = await erase_and_rewind(
             catalog, session_id, user_id, channel,
-            client_message_id=regen_client_id, include_after=True,
+            client_message_id=regen_client_id, turn_id=turn_id, include_after=True,
         )
         if not result.get("success"):
             raise HTTPException(
@@ -246,17 +251,21 @@ async def http_regen(request: Request, session_id: str,
 @router.delete("/session/{session_id}/message")
 async def http_delete_message(request: Request, session_id: str,
                                user_id: str = Query(...), channel: str = Query(...),
-                               client_message_id: str = Query(default="")):
+                               client_message_id: str = Query(default=""),
+                               turn_id: str = Query(default="")):
     """删除消息：物理抹除目标单轮（user+assistant+tools）。
 
     唯一路径：transcript 全抹除内核 erase_and_rewind（include_after=False）——
-    只删目标 turn，从模型 context 挖掉该轮并保留前后轮。定位键只认 client_message_id。
+    只删目标 turn，从模型 context 挖掉该轮并保留前后轮；纯 UI/命令 turn 不动模型 context。
+    定位键为 client_message_id 或 turn_id（legacy 老会话形如 legacy:N），至少一个。
     """
     try:
-        if not client_message_id:
+        client_message_id = client_message_id.strip() if isinstance(client_message_id, str) else ""
+        turn_id = turn_id.strip() if isinstance(turn_id, str) else ""
+        if not client_message_id and not turn_id:
             raise HTTPException(
                 status_code=400,
-                detail="缺少 client_message_id（消息属性可能尚未就绪，请等几秒后或刷新页面后重试）",
+                detail="缺少定位键（client_message_id 与 turn_id 均为空，该消息无可定位标识）",
             )
         user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
         await _stop_session_stream(request, session_id, channel)
@@ -265,7 +274,7 @@ async def http_delete_message(request: Request, session_id: str,
         catalog = getattr(ws, "transcript_store", None)
         result = await erase_and_rewind(
             catalog, session_id, user_id, channel,
-            client_message_id=client_message_id, include_after=False,
+            client_message_id=client_message_id, turn_id=turn_id, include_after=False,
         )
         if not result.get("success"):
             raise HTTPException(status_code=409, detail=result.get("error") or "删除失败")
@@ -283,15 +292,19 @@ async def http_delete_message(request: Request, session_id: str,
 @router.get("/session/{session_id}/message")
 async def http_get_message(request: Request, session_id: str,
                            user_id: str = Query(...), channel: str = Query(...),
-                           client_message_id: str = Query(default="")):
-    """获取消息详情：按 client_message_id 从 transcript 精确查找，返回完整 JSON。
+                           client_message_id: str = Query(default=""),
+                           turn_id: str = Query(default="")):
+    """获取消息详情：按定位键从 transcript 精确查找，返回完整 JSON。
 
-    定位键只认 client_message_id（= turn_id 剥前缀，发送时即写入；老会话已全量迁移）。
+    定位键为 client_message_id 或 turn_id（legacy 老会话形如 legacy:N），至少一个；
+    匹配兼容 legacy 嵌套 cid 与 turn_id + ordinal==0（用户首条消息）。
     """
-    if not client_message_id:
+    client_message_id = client_message_id.strip() if isinstance(client_message_id, str) else ""
+    turn_id = turn_id.strip() if isinstance(turn_id, str) else ""
+    if not client_message_id and not turn_id:
         raise HTTPException(
             status_code=400,
-            detail="缺少 client_message_id（消息属性可能尚未就绪，请等几秒后或刷新页面后重试）",
+            detail="缺少定位键（client_message_id 与 turn_id 均为空，该消息无可定位标识）",
         )
     try:
         user_id, channel = await _resolve_identity(request, session_id, user_id, channel)
@@ -299,10 +312,10 @@ async def http_get_message(request: Request, session_id: str,
         catalog = getattr(ws, "transcript_store", None)
         idx, msg_dict = get_message_from_transcript(
             catalog, session_id, user_id, channel,
-            client_message_id=client_message_id,
+            client_message_id=client_message_id, turn_id=turn_id,
         )
         if msg_dict is None:
-            raise HTTPException(status_code=404, detail="按 client_message_id 未找到消息，请等几秒后或刷新页面后重试")
+            raise HTTPException(status_code=404, detail="未找到消息，请确认消息标识或刷新页面后重试")
         return {"success": True, "index": idx, "message": msg_dict}
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))

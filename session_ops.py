@@ -1,8 +1,9 @@
 """会话操作核心（v2.12.0：纯 transcript 路径）。
 
 抹除内核 erase_and_rewind 走宿主 transcript store（find_turn_for_message /
-event_log / rebuild_projections / replace_runtime_state）；定位键统一为
-client_message_id。legacy JSON 读写（SessionOperator / SafeJSONSession）已全部移除。
+event_log / rebuild_projections / replace_runtime_state）；定位键为
+client_message_id 或 turn_id（legacy 老会话形如 legacy:N）。legacy JSON 读写
+（SessionOperator / SafeJSONSession）已全部移除。
 get_user_content / 媒体重建等通用能力保留。
 """
 
@@ -393,17 +394,20 @@ _CONTENT_BLOCK_ALLOWED = {
 
 
 def _truncate_state_fields(state: Dict[str, Any]) -> Dict[str, Any]:
-    """抹除后逐字段清理 agent.state（副本实验确认的处置表）。
+    """抹除后逐字段清理 agent.state。
 
-    - summary：清空（非空会被前置进模型 messages → 从摘要继续看到被抹除历史）
-    - agent.scroll：pop（让宿主重建；load_state 容忍缺失）
+    - agent.state.summary：**保留**（作者裁定：/compact 驱逐旧上下文后，这是唯一
+      完整保留被驱逐上下文的摘要；清空会永久丢失该摘要并引入灾难，不得以
+      「防 stale summary 注入模型」为由清空）
+    - agent.scroll：清掉指向被抹 turn 的指针让宿主重建，但保留 dict 形态的
+      continuation_summary（Scroll 压缩摘要，宿主按 covered_seq 自行校验证据
+      是否仍持久，证据失效会自行丢弃；不再一刀切 pop 导致 No Continuation Summary）
     - middle_context.qwenpaw_auto_memory_turn_state：清（按 reply_id 记账的陈旧指针）
     - reply_context.reply_id：清（陈旧 delta 指针）
     context 本身的截断由调用方按 client id 下标完成。
     """
     try:
         inner = state["agent"]["state"]
-        inner["summary"] = ""
         mc = inner.get("middle_context")
         if isinstance(mc, dict):
             mc.pop("qwenpaw_auto_memory_turn_state", None)
@@ -415,10 +419,14 @@ def _truncate_state_fields(state: Dict[str, Any]) -> Dict[str, Any]:
             # 回复后下一回复用新 id，同时断掉 auto_memory 的陈旧指针）。
             rc.pop("reply_id", None)
         agent = state["agent"]
+        scroll = agent.get("scroll")
+        cs = scroll.get("continuation_summary") if isinstance(scroll, dict) else None
         agent.pop("scroll", None)
+        if isinstance(cs, dict):
+            agent["scroll"] = {"continuation_summary": cs}
     except (KeyError, TypeError) as e:
-        # 禁止静默兜底：state 结构漂移时若只 debug 后返回，summary/scroll 未清
-        # → 旧历史仍可能从摘要/滚动注入模型 context，抹除退化成掩耳盗铃。显式中止。
+        # 禁止静默兜底：state 结构漂移时若只 debug 后返回，scroll 指针与
+        # reply_id/auto_memory 陈旧未清，抹除会留下坏指针。显式中止。
         raise ValueError(f"抹除 state 字段清理失败（结构异常）: {e}") from e
     return state
 
@@ -438,6 +446,36 @@ def _split_context_for_erase(
     return list(ctx[:cut]) + list(ctx[ctx_end:])
 
 
+def _context_window_min_seq(
+    conn: Any, session_id: str, ctx_cid_pos: dict[str, int],
+    seq_by_turn: dict[str, int],
+) -> int | None:
+    """当前 context 真实轮覆盖的最小 transcript turn_seq（压缩边界）。
+
+    context 里的带 cid user 消息反查 transcript_messages 得到所属 turn：
+    同一 cid 在 regenerate 时会有多个 turn，宿主按 created_at DESC 取最新，
+    故**每 cid 取最大 turn_seq**，再**跨 cid 取最小**作为当前窗口起点。
+    若对同 cid 取最小，会把压缩前的旧 regenerate turn 拉进允许范围而越界。
+    全部反查不到时返回 None，由调用方保守中止（禁止猜下标）。
+    """
+    min_seq: int | None = None
+    for cid in ctx_cid_pos:
+        rows = conn.execute(
+            "SELECT DISTINCT turn_id FROM transcript_messages "
+            "WHERE session_id=? AND client_message_id=?",
+            (session_id, cid),
+        ).fetchall()
+        cid_seqs = [
+            seq_by_turn[str(r["turn_id"])] for r in rows
+            if str(r["turn_id"]) in seq_by_turn
+        ]
+        if cid_seqs:
+            cid_seq = max(cid_seqs)
+            if min_seq is None or cid_seq < min_seq:
+                min_seq = cid_seq
+    return min_seq
+
+
 def _clean_content_blocks(raw_blocks: Any) -> list[Dict[str, Any]]:
     """把 transcript content blocks 清洗成 SDK/前端可直接用的 dict 列表。"""
     blocks: list[Dict[str, Any]] = []
@@ -455,6 +493,39 @@ def _clean_content_blocks(raw_blocks: Any) -> list[Dict[str, Any]]:
     return blocks
 
 
+def _norm_cid(value: Any) -> str:
+    """归一化 client_message_id：去空白、剥 client: 前缀（与宿主 turn_id 同域）。"""
+    if not isinstance(value, str):
+        return ""
+    v = value.strip()
+    return v[7:] if v.startswith("client:") else v
+
+
+def _norm_tid(value: Any) -> str:
+    """归一化 turn_id：去空白，纯空白视为未提供。"""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _verify_locator_ownership(
+    store: Any, session_id: str, client_message_id: str, turn_id: str,
+) -> None:
+    """两键同时给出时反查归属一致性；不一致显式抛 ValueError，禁止静默二选一。
+
+    比对的是同一域（transcript_turns.turn_id 与 find_turn_for_message 的返回），
+    不用裸字符串比较 cid 与 turn_id（宿主有 client:/delivery_id:/turn_id:/
+    regenerate:/turn: 五种形态）。
+    """
+    if not client_message_id or not turn_id:
+        return
+    cid_turn = store.find_turn_for_message(
+        session_id=session_id, client_message_id=client_message_id,
+    )
+    if not cid_turn or str(cid_turn) != str(turn_id):
+        raise ValueError(
+            f"client_message_id 与 turn_id 指向不同回合（{cid_turn} vs {turn_id}），已中止"
+        )
+
+
 async def erase_and_rewind(
     catalog: Any,
     session_id: str,
@@ -463,6 +534,7 @@ async def erase_and_rewind(
     *,
     message_id: str = "",
     client_message_id: str = "",
+    turn_id: str = "",
     include_after: bool = True,
 ) -> Dict[str, Any]:
     """物理抹除目标 turn（及可选之后所有 turn）并真回退模型 context。
@@ -470,9 +542,10 @@ async def erase_and_rewind(
     全抹除方案统一内核：rewind / regen（include_after=True，抹除目标及之后）、
     delete（include_after=False，只抹除目标单 turn）共用。
 
-    定位用宿主公开 API ``find_turn_for_message``——助手消息 id 也能解析到 turn
-    （实测），彻底绕开旧 P0 路径「用助手 original_id 调 get_user_message_text
-    只认 user → 409 找不到」的脆弱点，不再依赖前端 client id / regenerate 前缀。
+    定位优先按宿主公开 API ``find_turn_for_message``（助手消息 id 也能解析到 turn）；
+    legacy 老会话的 turn_id 形如 ``legacy:11``，由前端原样上传 ``turn_id`` 兜底，
+    复用 step3 的 ``seq_by_turn`` 判存在性。两键同时给出时必须反查归属一致性，
+    禁止裸字符串比较（宿主 turn_id 形态有 client:/delivery_id:/turn_id:/regenerate:/turn:）。
 
     Returns:
         {"success", "erased_turns": [turn_id], "rewound_text": str,
@@ -499,14 +572,27 @@ async def erase_and_rewind(
                 return out
 
             # 1. 定位目标 turn（助手 msg id 也能定位 → 绕开 409）
-            target_turn = store.find_turn_for_message(
-                session_id=session_id,
-                message_id=message_id or None,
-                client_message_id=client_message_id or None,
-            )
-            if not target_turn:
-                out["error"] = "无法按消息定位 turn（请刷新页面后重试）"
+            # 两键归一化（去空白、剥 client: 前缀）；两键都给须反查归属一致。
+            # turn_id 给定时跳过 find_turn_for_message，存在性由 step3 的
+            # seq_by_turn 判定（不在事务外访问 store._conn）。
+            cid = _norm_cid(client_message_id)
+            tid = _norm_tid(turn_id)
+            try:
+                _verify_locator_ownership(store, session_id, cid, tid)
+            except ValueError as e:
+                out["error"] = str(e)
                 return out
+            if tid:
+                target_turn = tid
+            else:
+                target_turn = store.find_turn_for_message(
+                    session_id=session_id,
+                    message_id=message_id or None,
+                    client_message_id=cid or None,
+                )
+                if not target_turn:
+                    out["error"] = "无法按消息定位 turn（请刷新页面后重试）"
+                    return out
 
             with store._transaction():
                 conn = store._conn
@@ -582,31 +668,86 @@ async def erase_and_rewind(
                 gen = int(srow["context_generation"])
                 usage = json.loads(srow["current_usage_json"]) if srow["current_usage_json"] else None
 
-                # 6. 定位 context 截断点：按目标 user 的 client id 找下标。
-                #    反向遍历取最后一个（对齐官方 console_turn_state.py:104-117，
-                #    client id 重发/steering 重复时截在最后一次出现，不多删有效历史）。
+                # 6. 定位 context 截断点：按 user 消息的 client id 找下标。
+                #    同 cid 重复时取最后一次出现（对齐官方
+                #    console_turn_state.py:104-117，不多删有效历史）。
                 ctx = state.get("agent", {}).get("state", {}).get("context", [])
+                ctx_cid_pos: dict[str, int] = {}
+                for i, m in enumerate(ctx):
+                    if not isinstance(m, dict) or m.get("role") != "user":
+                        continue
+                    meta = m.get("metadata")
+                    if isinstance(meta, dict) and isinstance(meta.get(_CTX_CLIENT_KEY), str):
+                        ctx_cid_pos[meta[_CTX_CLIENT_KEY]] = i
+
+                # 6a. 显式压缩边界：当前 context 真实轮覆盖的最小 transcript turn_seq。
+                #     目标在其之前 = 已被压缩摘出 context 的历史轮（含旧命令气泡），
+                #     一律显式中止、零删除，禁止把已压入摘要的历史回退重抹。
+                ctx_min_seq = _context_window_min_seq(
+                    conn, session_id, ctx_cid_pos, seq_by_turn,
+                )
+                if ctx_min_seq is None:
+                    out["error"] = "无法确定当前上下文压缩边界（context 无带 client id 的真实轮），已中止"
+                    return out
+                if target_seq < ctx_min_seq:
+                    out["error"] = "目标位于当前上下文压缩边界之前，无法回退或删除（对应轮次已压入摘要）"
+                    return out
+
+                # 纯 UI / 命令 turn（如 /compact、/compact_str、/history）：user 首条
+                # text block 以 / 开头，且 cid 非空、不在 context 中——从不进模型 context。
+                first_text = next((
+                    b.get("text") for b in out["rewound_content"]
+                    if isinstance(b, dict) and b.get("type") == "text"
+                    and isinstance(b.get("text"), str)
+                ), "")
+                is_command_turn = (
+                    bool(target_cid)
+                    and target_cid not in ctx_cid_pos
+                    and first_text.lstrip().startswith("/")
+                )
+                ui_only_turn = False
                 cut = None
-                if target_cid:
-                    for i in range(len(ctx) - 1, -1, -1):
-                        m = ctx[i]
-                        if not isinstance(m, dict) or m.get("role") != "user":
-                            continue
-                        meta = m.get("metadata")
-                        if isinstance(meta, dict) and meta.get(_CTX_CLIENT_KEY) == target_cid:
-                            cut = i
-                            break
-                if cut is None:
+                ctx_end = None
+                if include_after:
+                    # 抹除范围覆盖目标及之后所有 turn：只要其中任一真实轮的 cid
+                    # 仍在 context 中，就必须真截断（命令 turn 起点也不得跳过
+                    # step10，否则 event 已删而模型仍看被抹真实轮 = 掩耳盗铃）。
+                    hits = []
+                    for t in erase_turns:
+                        u = conn.execute(
+                            "SELECT client_message_id FROM transcript_messages "
+                            "WHERE session_id=? AND turn_id=? AND role='user' "
+                            "ORDER BY ordinal LIMIT 1", (session_id, str(t)),
+                        ).fetchone()
+                        if u and u["client_message_id"]:
+                            pos = ctx_cid_pos.get(str(u["client_message_id"]))
+                            if pos is not None:
+                                hits.append(pos)
+                    if hits:
+                        cut = min(hits)
+                        ctx_end = len(ctx)
+                    else:
+                        # 范围内没有任何真实轮在 context：若目标本身是从不进 context 的
+                        # 纯展示 / 命令 turn（如末尾的 /compact_str、/history），本就无需
+                        # 截断 context，与单轮删除一致只抹 event + rebuild。
+                        ui_only_turn = is_command_turn
+                else:
+                    ui_only_turn = is_command_turn
+                    if not ui_only_turn:
+                        cut = ctx_cid_pos.get(target_cid) if target_cid else None
+                        if cut is None:
+                            out["error"] = "无法在模型 context 中定位目标 user 消息（client id 缺失）"
+                            return out
+                        # delete 的 context 右边界：从目标 user 往后到下一个 user 之前
+                        ctx_end = cut + 1
+                        while ctx_end < len(ctx) and (
+                            not isinstance(ctx[ctx_end], dict) or ctx[ctx_end].get("role") != "user"
+                        ):
+                            ctx_end += 1
+                if not ui_only_turn and cut is None:
                     # 找不到 client id → 显式报错（禁止静默兜底：宁可中止不猜下标）
                     out["error"] = "无法在模型 context 中定位目标 user 消息（client id 缺失）"
                     return out
-                # delete 的 context 右边界：从目标 user 往后到下一个 user 之前（含其 assistant/tool）
-                ctx_end = cut + 1
-                if not include_after:
-                    while ctx_end < len(ctx) and (
-                        not isinstance(ctx[ctx_end], dict) or ctx[ctx_end].get("role") != "user"
-                    ):
-                        ctx_end += 1
 
                 # 7. 删 FK 依赖（projection_turn_usage.event_seq → event_log，NO ACTION）
                 conn.execute("DELETE FROM projection_turn_usage WHERE session_id=?", (session_id,))
@@ -625,24 +766,26 @@ async def erase_and_rewind(
                 # 10. rebuild 之后截断 context + 清字段 + replace_runtime_state
                 #     （副本实验确认：先截断再 rebuild 会被 revision 覆盖）
                 #     generation/usage 用 rebuild 后库里的现值（revision 恢复），不用旧快照
-                after = conn.execute(
-                    "SELECT context_generation, current_usage_json "
-                    "FROM session_runtime WHERE session_id=?", (session_id,),
-                ).fetchone()
-                final_gen = int(after["context_generation"]) if after else gen
-                final_usage = (
-                    json.loads(after["current_usage_json"]) if after and after["current_usage_json"]
-                    else usage
-                )
-                state = json.loads(json.dumps(state))  # 深拷贝，避免污染原对象
-                state["agent"]["state"]["context"] = _split_context_for_erase(
-                    ctx, cut, ctx_end, include_after,
-                )
-                state = _truncate_state_fields(state)
-                store.replace_runtime_state(
-                    session_id=session_id, user_id=user_id, channel=channel,
-                    state=state, context_generation=final_gen, current_usage=final_usage,
-                )
+                #     纯 UI / 命令 turn 跳过：模型 context 与 state_json 原样保留。
+                if not ui_only_turn:
+                    after = conn.execute(
+                        "SELECT context_generation, current_usage_json "
+                        "FROM session_runtime WHERE session_id=?", (session_id,),
+                    ).fetchone()
+                    final_gen = int(after["context_generation"]) if after else gen
+                    final_usage = (
+                        json.loads(after["current_usage_json"]) if after and after["current_usage_json"]
+                        else usage
+                    )
+                    state = json.loads(json.dumps(state))  # 深拷贝，避免污染原对象
+                    state["agent"]["state"]["context"] = _split_context_for_erase(
+                        ctx, cut, ctx_end, include_after,
+                    )
+                    state = _truncate_state_fields(state)
+                    store.replace_runtime_state(
+                        session_id=session_id, user_id=user_id, channel=channel,
+                        state=state, context_generation=final_gen, current_usage=final_usage,
+                    )
 
             out["erased_turns"] = erase_turns
             out["success"] = True
@@ -711,43 +854,73 @@ def get_message_from_transcript(
     channel: str,
     *,
     client_message_id: str = "",
+    turn_id: str = "",
 ) -> tuple[int | None, Dict[str, Any] | None]:
     """从宿主 transcript 取消息完整 JSON（查看消息按钮）。
 
-    唯一路径：按 client_message_id（发送时前端即写入 user 消息 metadata，立即可用）
-    精确匹配。get_page 每次最多 100 turn，按 next_before 游标翻页（从最新到最旧）。
-    返回 (index, msg_dict)；未找到 (None, None)。
+    两键归一化（去空白、剥 client: 前缀）后精确匹配：
+    - 两键都给：先按宿主 find_turn_for_message 反查归属一致性（与抹除内核同校验），
+      再按唯一 turn_id + ordinal==0 取该 turn 首条 user 消息；
+    - 仅 cid：顶层 → metadata.metadata 嵌套精确匹配；
+    - 仅 turn_id：qwenpaw_transcript_position.turn_id + ordinal==0。
+    get_page 按 next_before 翻页（从最新到最旧），上限 1000 页（实测长会话 257 页）；
+    耗尽上限显式抛 ValueError（→ 409），不静默伪装 404。多命中返回 (None, None)，
+    不猜下标、不吞异常。
     """
-    if catalog is None or not client_message_id:
+    cid = _norm_cid(client_message_id)
+    tid = _norm_tid(turn_id)
+    if catalog is None or (not cid and not tid):
         return None, None
-    try:
-        before = None
-        seen = 0
-        for _ in range(100):  # 防死循环：最多 100 页 = 10000 turn
-            page = catalog.get_page(
-                session_id=session_id, user_id=user_id, channel=channel,
-                before=before, limit=100,
-            )
-            if page is None:
-                return None, None
-            msgs = list(getattr(page, "messages", []) or [])
-            if not msgs:
-                return None, None
-            for m in msgs:
-                meta = getattr(m, "metadata", None) or {}
-                if (isinstance(meta, dict)
-                        and meta.get(CLIENT_ID_KEY) == client_message_id):
-                    return seen, _message_to_dict(m)
-            seen += len(msgs)
-            if not getattr(page, "has_more", False):
-                break
-            before = getattr(page, "next_before", None)
-            if before is None:
-                break
-        return None, None
-    except Exception:
-        logger.debug("get_message_from_transcript 失败", exc_info=True)
-        return None, None
+    if cid and tid:
+        lease = getattr(catalog, "_lease", None)
+        if lease is None:
+            raise ValueError("catalog 不可用（无 _lease），无法校验双键归属")
+        with lease(session_id=session_id, user_id=user_id, channel=channel,
+                   create=False) as handle:
+            store = getattr(handle, "store", None)
+            if store is None:
+                raise ValueError("handle 无 store，无法校验双键归属")
+            _verify_locator_ownership(store, session_id, cid, tid)
+    before = None
+    seen = 0
+    cid_hits: list[tuple[int, Any]] = []
+    tid_hits: list[tuple[int, Any]] = []
+    for _ in range(1000):  # 防死循环：实测长会话 257 页，留 4 倍余量
+        page = catalog.get_page(
+            session_id=session_id, user_id=user_id, channel=channel,
+            before=before, limit=100,
+        )
+        if page is None:
+            return None, None
+        msgs = list(getattr(page, "messages", []) or [])
+        if not msgs:
+            return None, None
+        for j, m in enumerate(msgs):
+            meta = getattr(m, "metadata", None) or {}
+            if not isinstance(meta, dict):
+                continue
+            pos = meta.get("qwenpaw_transcript_position")
+            pos = pos if isinstance(pos, dict) else {}
+            nested = meta.get("metadata")
+            nested = nested if isinstance(nested, dict) else {}
+            msg_cid = _norm_cid(meta.get(CLIENT_ID_KEY) or nested.get(CLIENT_ID_KEY))
+            if cid and msg_cid == cid:
+                cid_hits.append((seen + j, m))
+            if (tid and pos.get("turn_id") == tid
+                    and pos.get("ordinal") == 0):
+                tid_hits.append((seen + j, m))
+        seen += len(msgs)
+        if not getattr(page, "has_more", False):
+            break
+        before = getattr(page, "next_before", None)
+        if before is None:
+            break
+    else:
+        raise ValueError("超出分页查找上限（1000 页），请刷新会话或改用更新的消息")
+    hits = tid_hits if (cid and tid) else (cid_hits if cid else tid_hits)
+    if len(hits) == 1:
+        return hits[0][0], _message_to_dict(hits[0][1])
+    return None, None
 
 
 def _message_to_dict(msg: Any) -> Dict[str, Any]:

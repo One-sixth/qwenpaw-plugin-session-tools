@@ -42,7 +42,8 @@ class _FakeCursor:
 class _FakeConn:
     """按 SQL 特征分派结果，并记录执行序列供顺序断言。"""
 
-    def __init__(self, *, running, turns, urow, blocks, srow, after, events):
+    def __init__(self, *, running, turns, urow, blocks, srow, after, events,
+                 cid_turn_map=None):
         self.running = running
         self.turns = turns
         self.urow = urow
@@ -50,6 +51,7 @@ class _FakeConn:
         self.srow = srow
         self.after = after
         self.events = events
+        self.cid_turn_map = cid_turn_map if cid_turn_map is not None else {}
 
     def execute(self, sql, params=()):
         s = " ".join(sql.split())
@@ -59,6 +61,9 @@ class _FakeConn:
         if "FROM transcript_turns" in s:
             return _FakeCursor(all_rows=self.turns)
         if "FROM transcript_messages" in s:
+            if "SELECT DISTINCT turn_id" in s and len(params) >= 2:
+                tid = self.cid_turn_map.get(params[1])
+                return _FakeCursor(all_rows=[{"turn_id": tid}] if tid else [])
             return _FakeCursor(one=self.urow)
         if "FROM transcript_blocks" in s:
             return _FakeCursor(all_rows=self.blocks)
@@ -140,7 +145,7 @@ def _base_turns():
 
 def make_harness(*, ctx=None, turns=None, target_turn="t1", urow_cid="cid-1",
                  urow_mid="m1", blocks=None, running=0, state_missing=False,
-                 after=None):
+                 after=None, cid_turn_map=None):
     ctx = ctx if ctx is not None else _base_ctx()
     turns = turns if turns is not None else _base_turns()
     state = _base_state(ctx)
@@ -161,6 +166,8 @@ def make_harness(*, ctx=None, turns=None, target_turn="t1", urow_cid="cid-1",
             {"payload_json": json.dumps({"type": "text", "text": "orig"})}
         ],
         srow=srow, after=after, events=events,
+        cid_turn_map=(cid_turn_map if cid_turn_map is not None
+                      else {"cid-0": "t0", "cid-1": "t1", "cid-2": "t2"}),
     )
     store = _FakeStore(conn, target_turn, events)
     catalog = _FakeCatalog(_FakeHandle(store))
@@ -195,7 +202,7 @@ class TestEraseSuccessPaths:
         assert replaced is not None
         inner = replaced["state"]["agent"]["state"]
         assert inner["context"] == h["ctx"][:2]  # 截到目标 U1 之前
-        assert inner["summary"] == ""
+        assert inner["summary"] == "old summary"  # /compact 唯一完整摘要，必须保留
         assert "reply_id" not in inner["reply_context"]
         assert "scroll" not in replaced["state"]["agent"]
         assert "qwenpaw_auto_memory_turn_state" not in inner["middle_context"]

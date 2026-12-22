@@ -1,14 +1,16 @@
 /**
  * QwenPaw 会话增强工具 — 前端 UI（QwenPaw 2.x 版本）
  *
- * ★ 消息定位策略（v2.12.0 统一）：
- *   只按 client_message_id 定位（= turn_id 剥 client: 前缀的裸 uuid，发送时前端即写入）。
- *   original_id 由服务端回填、新消息到达时尚未就绪，已全面废弃；legacy JSON 路径已砍。
+ * ★ 消息定位策略（legacy 老会话兼容）：
+ *   getLocator(ctx) 返回 {client_message_id, turn_id}，两键至少一个即放行，
+ *   后端按 turn_id 兜底定位（如 legacy:N），两键都无才显式中止、不猜下标。
+ *   original_id 与 legacy JSON 路径已废弃。
  *
- * 数据来源（getRegenClientId）：
- *   - 用户气泡：ctx.data.input[0].metadata.qwenpaw_client_message_id
- *   - 助手气泡：ctx.data.output[0].metadata.qwenpaw_transcript_position.turn_id 剥 client: 前缀
- *   - 两者都无 → 提示"请等几秒后或刷新页面后重试"（唯一兜底）
+ * 数据来源（getLocator）：
+ *   - client_message_id：顶层 qwenpaw_client_message_id → 嵌套 metadata.metadata 内的同名字段
+ *     （legacy 迁移消息的统一结构）→ 同消息 turn_id 以 client: 开头时剥前缀
+ *   - turn_id：input[0] / output[0].metadata.qwenpaw_transcript_position.turn_id 原样上传
+ *   - 两键都无 → 提示"该消息无可定位标识（旧迁移轮次）"
  *
  * 历史方案（已废弃，注释保留供参考）：
  *   - message_id 注入方案：改 envelope.py / utils.py 注入 msg.id → 前端拿不到（已移除）
@@ -108,36 +110,43 @@
   }
 
   /**
-   * 统一消息定位键：qwenpaw_client_message_id（传给后端抹除内核）。
+   * 统一消息定位器：返回 {client_message_id, turn_id}，供后端抹除/查看内核定位。
    *
-   * v2.12.0 起是唯一路径：original_id 已废弃、legacy JSON 路径已砍。
-   * user 消息发送时前端即写入 client id（立即可用），助手消息从 turn_id 前缀提取本轮 user client id。
-   * 后端 find_turn_for_message(client_message_id=裸uuid) 精确定位 turn。
-   *
-   * 用户气泡：input[0].metadata.qwenpaw_client_message_id。
-   * 助手气泡：output[0].metadata.qwenpaw_transcript_position.turn_id = "client:<本轮 user client id>"，
-   *   去掉 client: 前缀即得。
-   * @returns {string|null}
+   * 新会话：顶层 client id 或 turn_id="client:<cid>" 剥前缀，两键同指一轮。
+   * legacy 老会话：cid 嵌在 metadata.metadata（嵌套），turn_id 形如 "legacy:11"
+   *   原样上传供后端 step1 兜底定位。两键优先从同一条消息对象取，避免跨元素冲突。
+   * @returns {{client_message_id: string|null, turn_id: string|null}}
    */
-  function getRegenClientId(ctx) {
-    if (!ctx || !ctx.data) return null;
+  function _cleanLocatorStr(v) {
+    return typeof v === "string" ? (v.trim() || null) : null;
+  }
+
+  function getLocator(ctx) {
+    var empty = { client_message_id: null, turn_id: null };
+    if (!ctx || !ctx.data) return empty;
     var data = ctx.data;
-    // 用户气泡：input[0].metadata.qwenpaw_client_message_id（本轮 user client id）
-    if (data.input && data.input[0] && data.input[0].metadata) {
-      var cid = data.input[0].metadata.qwenpaw_client_message_id;
-      if (cid) return cid;
-    }
-    // 助手气泡：output[0].metadata.qwenpaw_transcript_position.turn_id = "client:<本轮 user client id>"
-    // （实测：助手/tool 消息自身无 qwenpaw_client_message_id，但 turn_id 前缀带的就是本轮 user 的 client id）
-    if (data.output && data.output[0] && data.output[0].metadata) {
-      var pos = data.output[0].metadata.qwenpaw_transcript_position;
-      var tid = pos && typeof pos === "object" ? pos.turn_id : null;
-      if (typeof tid === "string" && tid.indexOf("client:") === 0) {
-        var fromTurn = tid.slice(7);  // 去掉 "client:"
-        if (fromTurn) return fromTurn;
+    var sources = [
+      data.input && data.input[0],
+      data.output && data.output[0],
+    ];
+    for (var i = 0; i < sources.length; i++) {
+      var msg = sources[i];
+      if (!msg || typeof msg !== "object") continue;
+      var meta = msg.metadata && typeof msg.metadata === "object" ? msg.metadata : null;
+      var nested = meta && meta.metadata && typeof meta.metadata === "object" ? meta.metadata : null;
+      var pos = meta && meta.qwenpaw_transcript_position &&
+                typeof meta.qwenpaw_transcript_position === "object"
+        ? meta.qwenpaw_transcript_position : null;
+      var cid = _cleanLocatorStr(meta && meta.qwenpaw_client_message_id)
+        || _cleanLocatorStr(nested && nested.qwenpaw_client_message_id);
+      if (cid && cid.indexOf("client:") === 0) cid = _cleanLocatorStr(cid.slice(7));
+      var tid = _cleanLocatorStr(pos && pos.turn_id);
+      if (!cid && tid && tid.indexOf("client:") === 0) {
+        cid = _cleanLocatorStr(tid.slice(7));  // 新会话：turn_id 前缀带本轮 user client id
       }
+      if (cid || tid) return { client_message_id: cid, turn_id: tid };
     }
-    return null;
+    return empty;
   }
 
   /**
@@ -317,7 +326,7 @@
   // ── 按钮创建 ─────────────────────────────────────────────────────────
 
   /**
-   * 创建回退按钮配置（按 client id 定位）
+   * 创建回退按钮配置（按定位键定位）
    * @returns {Object} ChatActionSpec
    */
   function makeRewindButton() {
@@ -330,10 +339,9 @@
           return;
         }
 
-        // 唯一路径：client id（发送时前端即写入 metadata / turn_id 前缀剥离，立即可用）
-        var clientId = getRegenClientId(ctx);
-        if (!clientId) {
-          showToast("找不到消息 ID，请等几秒后或刷新页面后重试", "error");
+        var locator = getLocator(ctx);
+        if (!locator.client_message_id && !locator.turn_id) {
+          showToast("该消息无可定位标识（旧迁移轮次）", "error");
           return;
         }
         if (!confirmAction("确认要回退到该消息（删除之后所有消息）吗？")) return;
@@ -348,7 +356,8 @@
           session_id: sessionId,
           user_id: userInfo.user_id,
           channel: userInfo.channel,
-          client_message_id: clientId,
+          client_message_id: locator.client_message_id || "",
+          turn_id: locator.turn_id || "",
         };
 
         callApi("POST", "/session-tools/session/" + encodeURIComponent(sessionId) + "/rewind", params)
@@ -376,7 +385,7 @@
   }
 
   /**
-   * 创建删除按钮配置（按 client id 定位）
+   * 创建删除按钮配置（按定位键定位）
    * @returns {Object} ChatActionSpec
    */
   function makeDeleteButton() {
@@ -389,10 +398,9 @@
           return;
         }
 
-        // 唯一路径：client id（发送时前端即写入 metadata / turn_id 前缀剥离，立即可用）
-        var clientId = getRegenClientId(ctx);
-        if (!clientId) {
-          showToast("找不到消息 ID，请等几秒后或刷新页面后重试", "error");
+        var locator = getLocator(ctx);
+        if (!locator.client_message_id && !locator.turn_id) {
+          showToast("该消息无可定位标识（旧迁移轮次）", "error");
           return;
         }
         if (!confirmAction("确认要删除该轮对话（用户消息+助手回复）吗？")) return;
@@ -407,7 +415,8 @@
           session_id: sessionId,
           user_id: userInfo.user_id,
           channel: userInfo.channel,
-          client_message_id: clientId,
+          client_message_id: locator.client_message_id || "",
+          turn_id: locator.turn_id || "",
         };
 
         callApi("DELETE", "/session-tools/session/" + encodeURIComponent(sessionId) + "/message", params)
@@ -445,22 +454,22 @@
           return;
         }
         var userInfo = getUserSessionInfo();
-        // 唯一路径：client id（发送时前端即写入 metadata / turn_id 前缀剥离，立即可用）
-        var regenClientId = getRegenClientId(ctx);
-        if (!regenClientId) {
-          showToast("找不到消息 ID，请等几秒后或刷新页面后重试", "error");
+        var locator = getLocator(ctx);
+        if (!locator.client_message_id && !locator.turn_id) {
+          showToast("该消息无可定位标识（旧迁移轮次）", "error");
           return;
         }
 
         if (!confirmAction("确认要重新生成这条消息对应的回复吗？")) return;
 
-        // 带 client id 定位 + 原始 content（含附件）
+        // 带定位键 + 原始 content（含附件）
         var regenContent = getRegenContent(ctx);
         var params = {
           session_id: sessionId,
           user_id: userInfo.user_id,
           channel: userInfo.channel,
-          regen_client_id: regenClientId,
+          regen_client_id: locator.client_message_id || "",
+          turn_id: locator.turn_id || "",
         };
         if (regenContent) {
           params.regen_content = JSON.stringify(regenContent);
@@ -532,7 +541,7 @@
   }
 
   /**
-   * 创建检查按钮 — 按 client id 定位消息并展示完整 JSON
+   * 创建检查按钮 — 按定位键查找消息并展示完整 JSON
    * @returns {Object} ChatActionSpec
    */
   function makeInspectButton() {
@@ -551,17 +560,17 @@
           return;
         }
         var userInfo = getUserSessionInfo();
-        // 唯一路径：client id（发送时前端即写入 metadata / turn_id 前缀剥离，立即可用）
-        var clientId = getRegenClientId(ctx);
-        if (!clientId) {
-          showToast("找不到消息 ID，请等几秒后或刷新页面后重试", "error");
+        var locator = getLocator(ctx);
+        if (!locator.client_message_id && !locator.turn_id) {
+          showToast("该消息无可定位标识（旧迁移轮次）", "error");
           return;
         }
         var params = {
           session_id: sessionId,
           user_id: userInfo.user_id,
           channel: userInfo.channel,
-          client_message_id: clientId,
+          client_message_id: locator.client_message_id || "",
+          turn_id: locator.turn_id || "",
         };
 
         callApi("GET", "/session-tools/session/" + encodeURIComponent(sessionId) + "/message", params).then(function (result) {

@@ -1,6 +1,39 @@
 # Changelog
 
 本文件记录 qwenpaw-plugin-session-tools 的所有重要变更。
+
+## [2.12.6] - 2026-12-22
+
+### Fixed（压缩边界显式护栏）
+- 痛点：纯展示分支的「`/` 开头 + cid 不在 context」分不清「当前窗口内的命令气泡」和「压缩前已被摘出 context 的旧命令气泡」。副本实测把压缩边界前的 `legacy:9` 伪装成 `/compact` 后回退，成功抹除 7 个 turn、context 8→1，压缩摘要仍声称覆盖这些已删内容。
+- 修法：`erase_and_rewind` step6a 加显式边界闸——用当前 context 带 cid 的真实轮反查 transcript，同 cid 多 turn 取最新（对齐宿主 regenerate 复用 cid 时按 `created_at DESC` 取最新），再跨 cid 取最小 `turn_seq` 作当前窗口起点；目标在边界之前或边界无法确定时显式中止、零删除。delete / rewind / regen 与纯展示分支共用该闸，不引入时间字段、不猜下标。
+- 两轮无上下文复审由 CONCERNS 收敛到 SAFE（修正同 cid 取 min 放宽边界的窄场景），真实副本越界反例与三个正例回归、针对性单测通过。
+
+## [2.12.5] - 2026-12-22
+
+### Fixed（纯展示条目支持回退与重新生成）
+- 痛点：2.12.4 中 `/compact`、`/compact_str`、`/history` 等纯 UI 命令气泡的「删除」已生效，但「回退」「重新生成」仍报「无法在模型 context 中定位目标 user 消息（client id 缺失）」并中止、零删除。
+- 根因：回退/重新生成走 `include_after=True` 范围抹除，step6 仅当抹除范围内有真实轮 cid 命中 context 才计算截断点；当纯展示条目位于末尾、其后没有真实轮留在 context 时，命中为空被误判成定位失败。
+- 修法：把纯展示判据（目标 user 首条 text block 以 `/` 开头、cid 非空且不在 context）上提供两条路径共用；范围抹除命中为空且目标为纯展示条目时允许跳过 context 截断，只删 event + rebuild。只要范围内有任一真实轮命中 context 仍强制真截断；非命令条目命中为空继续显式报错中止。`plugin.py` 与前端零改动，regen 成功后仍按原语义重发目标命令原文。
+- 无上下文复审 SAFE，真实副本三场景回归与针对性单测通过。
+
+## [2.12.4] - 2026-12-22
+
+### Fixed（纯 UI 气泡删除与压缩摘要保留）
+- 痛点：在 fork 会话删 `/compact`、`/compact_str` 等纯 UI 命令气泡时报「无法在模型 context 中定位目标 user 消息（client id 缺失）」；删真实回合后 `/compact_str` 变成「No Continuation Summary」，压缩摘要丢失。
+- 抹除内核区分单轮删除与范围回退：仅 `include_after=False` 且目标 user 首条 str text block 以 `/` 开头、cid 非空且不在 context 时，判定为从不进模型 context 的命令气泡，只删 transcript 投影、跳过 context 截断与 state 替换；`include_after=True` 对抹除范围所有 user cid 与 context 求交，任一命中即真截断，无命中则显式中止，杜绝删掉真实轮 event 却把被抹轮留在 context。
+- `agent.state.summary` 绝不清空（`/compact` 驱逐旧 context 后它是唯一完整的被驱逐上下文摘要），同时保留 dict 形态 `scroll.continuation_summary`（其余 scroll 陈旧指针仍清掉让宿主重建，摘要有效性由宿主按 `covered_seq` 校验证据）。
+- 两路交叉复审同指一个 BLOCKER（命令 turn 起点回退漏截断 context）已修净；真实副本三场景回归与新增针对性单测通过。已丢失的历史摘要无归档可恢复，本修复只对后续抹除生效。
+
+## [2.12.3] - 2026-12-22
+
+### Fixed（legacy 老会话气泡按钮消息定位）
+- 痛点：`legacy:N` 迁移轮次的 client id 藏在气泡 `metadata.metadata` 嵌套层，turn_id 形如 `legacy:11`；前端只读顶层 cid 与 `client:` 前缀，四个按钮全部报「找不到消息 ID」，后端抹除内核 step1 也不认 `legacy:N`。
+- 前端 `getLocator(ctx)` 返回 `{client_message_id, turn_id}`：补读嵌套 cid，turn_id 原样上传，两键至少一个即放行；cid 与 turn_id 统一去空白并剥 `client:` 前缀，四按钮参数与后端逐一对齐。
+- 后端 4 端点补 `turn_id`（regen 保持 `regen_client_id`），按端点放宽 400 校验；`erase_and_rewind` step1 两键归属校验 + 复用 `seq_by_turn` 判存在，抹除内核 step4/6 不变。
+- 查看消息共享同一归属校验，两键一致时按 `turn_id + ordinal==0` 取该 turn 首条 user；分页上限提至 1000 页、耗尽显式 409（长会话 257 页实测此前必然 404）。
+- 边界：压缩前或已摘出 context 的轮次仍显式中止，不猜下标；不引入时间换算或文本匹配。方案两路复审与实施后两路交叉复审逐条抽验收敛。
+
 ## [2.12.2] - 2026-12-19
 
 ### Added（slash `/regen` 发信后自动刷新页面）

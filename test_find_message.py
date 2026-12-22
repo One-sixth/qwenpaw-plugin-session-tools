@@ -336,7 +336,7 @@ class TestTruncateStateFields:
         }}
         out = _truncate_state_fields(state)
         inner = out["agent"]["state"]
-        assert inner["summary"] == ""
+        assert inner["summary"] == "被抹除轮的摘要"  # /compact 唯一完整摘要，必须保留
         assert "scroll" not in out["agent"]
         assert "qwenpaw_auto_memory_turn_state" not in inner["middle_context"]
         assert inner["middle_context"]["qwenpaw_steer_boundary"] == {"keep": True}
@@ -346,7 +346,7 @@ class TestTruncateStateFields:
 
     def test_tolerates_missing_keys(self):
         out = _truncate_state_fields({"agent": {"state": {}}})
-        assert out["agent"]["state"]["summary"] == ""
+        assert "summary" not in out["agent"]["state"]  # 不新建也不清空
 
 
 class TestEraseAndRewindGuards:
@@ -427,7 +427,7 @@ class TestTruncatedStateLoadable:
         state = {"agent": {
             "state": {
                 "context": [{"role": "user", "name": "user", "content": [{"type": "text", "text": "hi"}]}],
-                "summary": "",
+                "summary": "被驱逐上下文的唯一完整摘要",
                 "middle_context": {"qwenpaw_auto_memory_turn_state": {"x": 1}},
                 "reply_context": {"reply_id": "old-id", "cur_iter": 3,
                                   "structured_schema": None, "structured_output": None},
@@ -439,7 +439,7 @@ class TestTruncatedStateLoadable:
         # model_validate 报错即失败——这是 reply_id=None bug 的守门
         loaded = AgentState.model_validate(state["agent"]["state"])
         assert isinstance(loaded.reply_id, str) and loaded.reply_id  # default_factory 补了新 id
-        assert loaded.summary == ""
+        assert loaded.summary == "被驱逐上下文的唯一完整摘要"
 
 
 class TestGetMessageFromTranscript:
@@ -497,4 +497,86 @@ class TestGetMessageFromTranscript:
         cat = MagicMock()
         assert get_message_from_transcript(cat, "sid", "u", "c") == (None, None)
         cat.get_page.assert_not_called()
+
+
+    def _pos_msg(self, mid, role, cid, turn_id, ordinal):
+        m = self._msg(mid, role, "2026-01-01T00:00:00+00:00", cid)
+        m.metadata["qwenpaw_transcript_position"] = {
+            "turn_id": turn_id, "turn_seq": 11, "ordinal": ordinal,
+        }
+        return m
+
+    def test_find_by_nested_cid(self):
+        """legacy 老会话：cid 藏在 metadata.metadata 嵌套层。"""
+        from session_ops import get_message_from_transcript
+        target = self._msg("legacy-user", "user", "2026-01-01T01:00:00+00:00")
+        target.metadata.pop(CLIENT_ID_KEY)  # legacy 气泡顶层无 cid
+        target.metadata["metadata"] = {"qwenpaw_client_message_id": "cid-legacy"}
+        page = MagicMock(messages=[target], has_more=False, next_before=None)
+        cat = MagicMock(); cat.get_page.return_value = page
+        idx, d = get_message_from_transcript(
+            cat, "sid", "u", "c", client_message_id="cid-legacy",
+        )
+        assert d is not None and d["id"] == "legacy-user" and idx == 0
+
+    def test_find_by_turn_id_ordinal_zero(self):
+        """仅 turn_id 时命中 ordinal==0 的 user 首条，不误中多片段 assistant。"""
+        from session_ops import get_message_from_transcript
+        a1 = self._pos_msg("assistant-1", "assistant", None, "legacy:11", 1)
+        u = self._pos_msg("user-11", "user", "cid-11", "legacy:11", 0)
+        a2 = self._pos_msg("assistant-2", "assistant", None, "legacy:11", 2)
+        page = MagicMock(messages=[a1, u, a2], has_more=False, next_before=None)
+        cat = MagicMock(); cat.get_page.return_value = page
+        idx, d = get_message_from_transcript(cat, "sid", "u", "c", turn_id="legacy:11")
+        assert d is not None and d["id"] == "user-11" and idx == 1
+
+    def _two_key_cat(self, cid_turn):
+        store = MagicMock()
+        store.find_turn_for_message.return_value = cid_turn
+        cat = MagicMock()
+        cat._lease.return_value.__enter__.return_value = MagicMock(store=store)
+        cat._lease.return_value.__exit__.return_value = False
+        return cat
+
+    def test_two_keys_same_turn_uses_turn_id(self):
+        """两键归属一致时按唯一 turn_id + ordinal==0 命中，cid 多命中不短路。"""
+        from session_ops import get_message_from_transcript
+        u = self._pos_msg("user-11", "user", "cid-11", "legacy:11", 0)
+        dup = self._pos_msg("assistant-11", "assistant", "cid-11", "legacy:11", 1)
+        page = MagicMock(messages=[dup, u], has_more=False, next_before=None)
+        cat = self._two_key_cat("legacy:11")
+        cat.get_page.return_value = page
+        idx, d = get_message_from_transcript(
+            cat, "sid", "u", "c", client_message_id="cid-11", turn_id="legacy:11",
+        )
+        assert d is not None and d["id"] == "user-11" and idx == 1
+
+    def test_two_keys_conflict_raises(self):
+        """两键指向不同回合时显式报错，不静默返回任一回合的消息。"""
+        from session_ops import get_message_from_transcript
+        import pytest
+        cat = self._two_key_cat("legacy:5")
+        with pytest.raises(ValueError, match="指向不同回合"):
+            get_message_from_transcript(
+                cat, "sid", "u", "c", client_message_id="cid-5", turn_id="legacy:11",
+            )
+
+    def test_page_limit_exhausted_raises(self):
+        """分页耗尽上限时显式报错（→409），不静默伪装 404。"""
+        from session_ops import get_message_from_transcript
+        import pytest
+        page = MagicMock(messages=[self._msg("x", "user", "t", "cid-x")],
+                         has_more=True, next_before="cursor")
+        cat = MagicMock(); cat.get_page.return_value = page
+        with pytest.raises(ValueError, match="超出分页查找上限"):
+            get_message_from_transcript(cat, "sid", "u", "c", turn_id="legacy:11")
+        assert cat.get_page.call_count == 1000
+
+    def test_no_position_turn_id_returns_none(self):
+        """无 qwenpaw_transcript_position 的消息不崩，turn_id-only 返回 (None, None)。"""
+        from session_ops import get_message_from_transcript
+        page = MagicMock(messages=[self._msg("x", "user", "t", "cid-x")],
+                         has_more=False, next_before=None)
+        cat = MagicMock(); cat.get_page.return_value = page
+        assert get_message_from_transcript(cat, "sid", "u", "c", turn_id="legacy:11") == (None, None)
 
